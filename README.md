@@ -1,221 +1,244 @@
-# secretd
+# Secure Password Manager Daemon — Requirements
 
-A local, in-memory secret cache daemon for Linux/Unix user services.
+> **Implementation status:** This document describes the new target
+> requirements. The repository still contains an unfinished prototype of the
+> earlier in-memory secret-cache design. **Start implementation from
+> [`MIGRATION.md`](MIGRATION.md)**, which maps the existing code to this
+> requirement and defines the order in which it must be built.
 
-> **Status:** Prototype/design in progress. This document describes the intended
-> requirements; it does not imply that every security feature is implemented.
+## 1. Objective
 
-## 1. Problem
+Develop a secure, reusable password and secret management daemon in Rust.
 
-Several Shepherd user services may need the same passphrase to decrypt one
-credential file with GPG. GPG may invoke Pinentry, which consults D-Bus Secret
-Service and activates KeePassXC. If KeePassXC itself depends on one of those
-services, a circular dependency results:
+The daemon shall maintain an encrypted vault containing password entries and arbitrary key-value attributes.
 
-```text
-service A -> GPG -> Pinentry -> D-Bus Secret Service -> KeePassXC -> service A
-```
+The primary objective is to require strong, multi-factor MASTERKEYS only for initial vault initialization or recovery, while supporting multiple convenient, independently configurable authentication profiles for subsequent session locking and unlocking.
 
-Serializing GPG calls with a file lock does not remove this cycle. Supplying a
-passphrase directly to GPG can bypass Pinentry, but also bypasses the usual
-GPG-agent caching path. `secretd` provides a separate cache for the services
-that need this credential, without changing global GPG behavior.
+## 2. Key Management Architecture
 
-## 2. Goals
+Implement a hierarchical cryptographic key management system using randomly generated internal keys.
 
-- One Rust executable with `server`, `unlock`, `lock`, `set`, and `get`
-  subcommands.
-- A persistent server and short-lived clients communicating over a Unix
-  domain socket.
-- In-memory key/value storage for arbitrary secret strings.
-- One successful unlock allows authorized client invocations to use the cache
-  until it is locked or the unlock lease expires.
-- Configurable TTL; expired values are never returned.
-- Cached values encrypted in memory using a cryptographically random
-  per-server-session key.
-- Tokio-based asynchronous IPC and concurrent client handling.
-- No dependency on GPG, Pinentry, D-Bus Secret Service, or KeePassXC.
+The key hierarchy shall include:
 
-## 3. Non-goals
+- **MASTERKEYS:** User-provided primary authentication factors used for initial vault access and recovery.
+- **Master KEK:** Derived from MASTERKEYS using appropriate KDFs.
+- **INTERNALMASTERKEY (IMK):** Randomly generated internal master key.
+- **VEK:** Randomly generated Vault Encryption Key used to encrypt vault contents.
+- **Additional KEKs/DEKs:** As required for independent key wrapping and entry encryption.
 
-`secretd` does not encrypt/decrypt files, invoke GPG, implement the Secret
-Service D-Bus API, persist secrets across server restarts, synchronize across
-machines, or act as a general-purpose password manager.
+Requirements:
 
-## 4. Architecture
+1. MASTERKEYS shall initially unlock the IMK.
+2. IMK shall protect the VEK.
+3. VEK shall encrypt and decrypt vault entries.
+4. Keys shall be independently generated and appropriately derived.
+5. Changing authentication methods or passwords shall not require re-encrypting vault entries.
+6. Key rotation and rewrapping shall be supported.
+7. All cryptographic operations shall use authenticated encryption.
 
-```text
-Shepherd service A ─┐
-Shepherd service B ─┼─ secretd client ─ Unix socket ─┐
-Shepherd service C ─┘                               │
-                                      secretd server
-                                      ├─ request handler
-                                      ├─ lock/unlock state
-                                      ├─ SecretStore
-                                      ├─ encrypted entries
-                                      └─ TTL cleanup
-```
+## 3. Vault Management
 
-The server owns the store and session key. Each client invocation connects,
-sends one request, receives one response, and exits. Clients do not need to
-share an environment variable or process memory.
+The daemon shall support:
 
-## 5. CLI
+- Create and initialize vault.
+- Load and unlock vault.
+- Lock vault.
+- Save and persist vault.
+- Add entries.
+- Delete entries.
+- Edit entries.
+- Retrieve entries.
+- Search entries.
+- Store arbitrary associated key-value attributes.
 
-Intended interface (exact option spelling may evolve):
+Vault persistence shall use an encrypted file format with versioning, integrity protection and atomic updates.
 
-```text
-secretd server [--socket PATH] [--ttl SECONDS]
-secretd unlock
-secretd lock
-secretd set KEY
-secretd get KEY
-```
+Support encrypted backup and restoration.
 
-- `server`: starts the daemon and constructs `SecretStore` internally.
-- `unlock`: prompts for the master password without echo and asks the server
-  to unlock.
-- `lock`: makes cached values unavailable and clears sensitive state.
-- `set KEY`: prompts for a secret value and stores it under `KEY`.
-- `get KEY`: returns the value associated with `KEY`.
+## 4. Daemon Session Management
 
-Do not put passwords in command-line arguments: process listings may expose
-them. `rpassword` is suitable for interactive terminal input, but it is not a
-GUI prompt and cannot prompt a non-interactive service with no TTY.
+A single daemon instance shall manage the vault throughout its lifetime.
 
-For scripts, successful `get` should write only the secret to stdout.
-Diagnostics/status messages belong on stderr.
+On initialization:
 
-## 6. Secret model
+1. Load the encrypted vault.
+2. Authenticate using MASTERKEYS.
+3. Recover/unlock IMK.
+4. Unlock VEK.
+5. Make vault operations available.
 
-Distinguish three things:
+The daemon shall support temporary locking and unlocking without requiring MASTERKEYS again, using configured session authentication profiles.
 
-- **Master password:** authenticates an `unlock` operation.
-- **Key:** a non-secret identifier, e.g. `gpg/credentials-file`.
-- **Value:** the passphrase or credential stored for that key.
+## 5. Session Authentication Profiles
 
-The preferred workflow is unlock once, then `set`/`get` while the server
-remains unlocked. The protocol and implementation must agree on this model.
-Do not leave placeholder unlock logic that always succeeds.
+Support dynamically configurable authentication profiles.
 
-## 7. TTL
+Each profile shall independently provide a mechanism for recovering/unwrapping IMK.
 
-- Server has a default TTL in seconds.
-- `set` records an expiry deadline; replacing a key resets its TTL.
-- `get` checks expiry itself, regardless of cleanup scheduling.
-- A background Tokio task periodically removes expired entries.
-- Use a monotonic clock (`Instant`) for runtime TTLs. Do not serialize it.
-- Initially use one TTL for all entries; per-entry TTL can be a later feature.
+Profiles shall support:
 
-## 8. Security requirements
+- Password authentication.
+- Fingerprint authentication.
+- Bluetooth device proximity authentication.
+- Hardware-backed authentication.
+- Additional pluggable authentication methods.
 
-- Unix domain socket only; no TCP listener.
-- Prefer a user-owned runtime directory, such as a directory under
-  `$XDG_RUNTIME_DIR`, with restrictive permissions.
-- Socket should be accessible only to the owning user (normally mode `0600`).
-- Before removing a stale path, verify it is actually a socket; never blindly
-  delete an arbitrary file.
-- Never log passwords, secret values, plaintext request bodies, or session keys.
-- Generate the session key using an OS-backed cryptographically secure RNG.
-- Encrypt values with a well-reviewed authenticated-encryption (AEAD)
-  implementation; do not invent cryptography.
-- `lock` clears entries and invalidates/zeroizes the session key.
-- Minimize secret copies and zeroize buffers where practical.
-- Enforce request-size limits and handle malformed/truncated messages safely.
+Authentication logic:
 
-In-memory encryption is defense-in-depth. It does not protect against an
-attacker able to inspect the server process memory or execute code as the same
-user. The cryptographic construction and key lifecycle must be implemented
-and reviewed before claiming this requirement is met.
+- Multiple profiles shall operate using OR logic.
+- Multiple methods within an individual profile shall operate using AND logic by default.
+- Profile configuration shall support adding and removing authentication methods.
+- Profiles shall be dynamically added, edited, enabled, disabled and deleted during a daemon session.
 
-## 9. IPC protocol
+Examples:
 
-Keep `Request` and `Response` in one shared `protocol` module, used by both
-client and server. A suitable starting shape is:
+- Profile 1: Password 1.
+- Profile 2: Password 2 AND Fingerprint 2.
+- Profile 3: Fingerprint 1.
+- Profile 4: Password 3 AND Bluetooth proximity.
 
-```rust
-enum Request {
-    Unlock { password: String },
-    Set { key: String, value: String },
-    Get { key: String },
-    Lock,
-}
+Successful authentication through any enabled profile shall permit recovery of the IMK and subsequent vault unlocking.
 
-enum Response {
-    Ok(Option<String>),
-    Error(String),
-}
-```
+Biometric authentication shall use an appropriate OS or hardware-backed authentication mechanism. Raw biometric data shall never be used directly as an encryption key.
 
-If bincode is used, both directions must use it:
+Bluetooth authentication shall require cryptographic device authentication and challenge-response rather than proximity detection alone.
 
-```text
-client: bincode serialize Request
-server: bincode deserialize Request
-server: bincode serialize Response
-client: bincode deserialize Response
-```
 
-Do not mix bincode and JSON. Unix streams are byte streams: one `read()` is
-not guaranteed to return the whole message. Use length-prefixed framing, a
-maximum frame size, `read_exact`, and `write_all`. EOF-based `read_to_end` can
-work for a one-request connection, but explicit framing is more robust.
+### Independent Profile Key Wrapping
 
-## 10. Runtime and modules
+1. Every authentication profile shall independently protect the same INTERNALMASTERKEY (IMK) using its own independently generated or derived Key Encryption Key (KEK).
 
-Tokio provides async Unix sockets, task spawning, synchronization, and TTL
-cleanup. Serde provides serialization traits; bincode is the binary protocol.
+2. Each profile shall maintain separate cryptographic wrapping material, including its own salt, KDF parameters, nonce and authentication tag as applicable.
 
-Recommended layout:
+3. Successful authentication through any one enabled profile shall independently recover the original IMK without requiring authentication through other profiles.
 
-```text
-src/
-├── main.rs       # CLI parsing and dispatch
-├── lib.rs        # public module declarations
-├── client.rs     # async socket client
-├── server.rs     # listener and request dispatch
-├── store.rs      # SecretStore, lock state, TTL, encryption
-└── protocol.rs   # shared Request and Response
-```
+4. Adding, modifying, replacing, disabling or deleting one profile shall not affect the cryptographic validity or functionality of other profiles.
 
-`lib.rs` should declare public modules. Library modules use `crate::protocol`
-and `crate::store`. Since `main.rs` is a separate binary crate when `lib.rs`
-exists, it imports the library through `secretd::...`.
+5. Revoking a profile shall invalidate its wrapped IMK and associated authentication credentials without requiring re-encryption of the vault entries or modification of other profiles.
 
-## 11. Acceptance criteria
+6. MASTERKEYS shall remain an independent recovery mechanism capable of recovering the original IMK regardless of the state or availability of session profiles.
 
-- [ ] Server starts on a configurable Unix socket.
-- [ ] Client can connect from a separate process.
-- [ ] Valid unlock succeeds; invalid unlock fails.
-- [ ] Set/get works across separate client invocations.
-- [ ] Missing and expired keys return structured errors.
-- [ ] Expired entries are never returned.
-- [ ] Lock makes values unavailable and clears sensitive state.
-- [ ] Restart loses cached values and creates a new session key.
-- [ ] Concurrent clients are handled safely.
-- [ ] Request and response use the same binary format.
-- [ ] Partial, malformed, truncated, and oversized requests do not crash server.
-- [ ] Socket permissions restrict access to the user.
-- [ ] No secrets appear in logs or command-line arguments.
-- [ ] Daemon can be managed as a Shepherd user service.
+7. All profiles shall recover exactly the same IMK. They shall not generate replacement IMKs during ordinary profile operations.
 
-## 12. Current prototype gaps
 
-Before relying on the current source, verify/fix:
+## 6. Profile Persistence
 
-1. `Request`/`Response` are public and defined once in `protocol.rs`.
-2. Both request and response use bincode on both sides (server response must
-   not use `serde_json::to_vec` if client expects bincode).
-3. IPC uses framing; a single `read()` into a 4096-byte buffer is not reliable.
-4. Async store operations are awaited and no synchronous lock is held over
-   `.await`.
-5. Unlock verifies the master password and lock state is enforced.
-6. Values are actually encrypted in memory; a plaintext HashMap is insufficient.
-7. TTL checks and cleanup use the same expiry model.
-8. CLI, protocol enum fields, and store method signatures agree.
-9. Server creates `SecretStore` internally and does not require callers to pass it.
-10. Socket permissions, stale-path validation, and graceful shutdown are handled.
+Support optional persistence of session authentication profiles.
 
-## 13. License
+Profiles may be stored in the vault file or a separate encrypted profile file.
 
-Add a project license before public distribution.
+Persistent profile records shall contain:
+
+- Profile identifier and description.
+- Authentication method types.
+- Authentication method configuration.
+- KDF parameters and salts where applicable.
+- Encrypted IMK or equivalent wrapped key material.
+- Required cryptographic metadata.
+
+Passwords shall never be persisted in plaintext.
+
+Password-based profiles shall persist only the necessary key-derivation parameters and encrypted key material.
+
+When a password is not available from the current session, the user shall be prompted to provide it during authentication.
+
+Hardware-backed profiles shall persist credential references and required wrapped key material, not raw biometric information.
+
+Profile persistence shall support:
+
+- Save and load.
+- Enable and disable.
+- Add and remove.
+- Modify and replace.
+- Revocation.
+
+## 7. Memory and Secret Protection
+
+All sensitive material shall receive strict memory protection.
+
+Requirements:
+
+1. Never persist plaintext passwords or master passwords.
+2. Minimize plaintext secret lifetime in memory.
+3. Use protected memory where practical.
+4. Zeroize password buffers immediately after KDF/authentication operations.
+5. Zeroize temporary keys and intermediate cryptographic buffers.
+6. Protect IMK and VEK while resident in memory.
+7. Zeroize decrypted entries after use or when no longer required.
+8. Prevent secrets from appearing in logs, error messages or debugging output.
+9. Disable core dumps and minimize process-memory exposure.
+10. Restrict swapping of sensitive memory where practical.
+
+Plaintext shall exist only transiently when cryptographic operations or authorized secret access require it.
+
+## 8. Locking and Expiration
+
+Support explicit locking and unlocking.
+
+Implement:
+
+- Vault lock.
+- Session lock.
+- Profile-based unlock.
+- Automatic inactivity locking.
+- Configurable session TTL.
+- Configurable authentication retry limits.
+- Immediate zeroization of usable vault keys when locked.
+
+Session profiles shall remain available for unlocking after session locking, without requiring MASTERKEYS again.
+
+The original MASTERKEYS shall always remain the ultimate recovery mechanism.
+
+## 9. Daemon Interface and Communication
+
+Implement a secure Unix domain socket interface.
+
+Support commands for:
+
+- Initialize.
+- Start daemon.
+- Stop daemon.
+- Unlock.
+- Lock.
+- Add entry.
+- Edit entry.
+- Delete entry.
+- Get entry.
+- Search entries.
+- Add profile.
+- Edit profile.
+- Delete profile.
+- List profiles.
+- Save and load vault.
+
+Use a versioned, validated IPC protocol with appropriate client authentication and socket permissions.
+
+## 10. Security and Reliability
+
+The implementation shall include:
+
+- Strong cryptographic randomness.
+- Memory zeroization.
+- Secure key derivation.
+- Authenticated encryption.
+- Authentication failure protection.
+- Profile revocation.
+- Atomic vault persistence.
+- Corruption detection.
+- Secure backup and restoration.
+- Cryptographic algorithm agility through versioned formats.
+- Automated security and cryptographic tests.
+
+## 11. Extensibility
+
+The architecture shall support additional authentication providers and key-management mechanisms without changing the vault encryption architecture.
+
+The design shall permit future integration with:
+
+- FIDO2/WebAuthn.
+- TPM.
+- Hardware security keys.
+- Linux PAM.
+- Biometric services.
+- Bluetooth authenticated devices.
+- Other secure authentication mechanisms.

@@ -1,329 +1,537 @@
-# AGENTS.md — Instructions for coding agents
+# AGENTS.md
+# secretd — Autonomous Coding Agent Instructions
 
-This file defines the project-specific rules for AI coding agents and human
-contributors working on `secretd`. Read it together with `README.md` and
-`DESIGN.md` before changing code.
+> **Start here:** implement the new requirements starting from
+> [`MIGRATION.md`](MIGRATION.md). The existing source is an unfinished
+> prototype of the earlier in-memory secret-cache design and must be migrated,
+> not assumed correct.
 
-## 1. Project purpose
+## 1. Project Identity
 
-`secretd` is a local, in-memory secret-cache daemon for Linux/Unix user
-services. Multiple short-lived client processes use a persistent server over a
-Unix domain socket to store and retrieve secret values by key.
+You are working on **secretd**, a secure password and secret management daemon written in Rust.
 
-The motivating use case is sharing a GPG credential-file passphrase between
-Shepherd-managed services without triggering a dependency cycle through
-Pinentry, D-Bus Secret Service, and KeePassXC.
+The project provides:
 
-The project stores and returns secret strings only. It does **not** encrypt or
-decrypt files, invoke GPG, implement Pinentry, or provide a D-Bus Secret
-Service implementation.
+- Encrypted persistent secret vault.
+- Hierarchical cryptographic key management.
+- Multiple independent authentication profiles.
+- Master-key-based recovery.
+- Session-level locking and unlocking.
+- Pluggable authentication providers.
+- Secure Unix domain socket communication.
+- CLI-based management.
 
-## 2. Read these documents first
+This is a security-sensitive system.
 
-- `README.md` is the product requirements and user-facing contract.
-- `DESIGN.md` describes the intended architecture, protocol, store, security
-  model, and implementation direction.
-- This file provides working rules for making changes.
+Correctness, security and architectural consistency take precedence over implementation speed, code brevity or convenience.
 
-If source code conflicts with these documents, do not silently assume either
-side is correct. Identify the inconsistency, explain its impact, and update the
-relevant code and documentation together. If a requirement is ambiguous,
-preserve existing behavior where safe and ask for clarification before making
-a product-level decision.
+---
 
-## 3. Non-negotiable requirements
+## 2. Mandatory Documentation
 
-- Keep the implementation as one Rust executable with server and client
-  subcommands.
-- Keep the server persistent and clients short-lived.
-- Use a Unix domain socket for local IPC. Do not add a TCP listener.
-- Keep secret values in memory only; do not add disk persistence unless the
-  product requirements are explicitly changed.
-- Support multiple independent client processes without shared environment
-  variables or process memory.
-- Keep TTL enforcement in the store. Expired values must never be returned,
-  even if background cleanup has not run yet.
-- Keep lock/unlock semantics explicit and enforced by the server.
-- Keep `secretd` independent of GPG, Pinentry, D-Bus Secret Service, and
-  KeePassXC. Do not call or activate those services from this project.
-- Do not add file encryption/decryption functionality. The value passed to
-  `secretd` may be used by another process to decrypt a file, but that work is
-  outside this program.
-- Do not put passwords or secret values in command-line arguments.
+Before making any changes, read and understand the following project documents:
 
-## 4. Rust architecture and module boundaries
+1. `README.md` — Project overview, setup and usage.
+2. `DESIGN.md` — Authoritative technical architecture and design.
+3. `AGENTS.md` — Development instructions and constraints.
+4. `MIGRATION.md` — Migration and implementation sequencing plan. **This is the
+   starting point for implementing the new requirements.** The repository
+   currently contains an unfinished prototype of the earlier in-memory
+   secret-cache design; follow `MIGRATION.md` to move it to this design.
+5. `IMPLEMENTATION_PLAN.md` — Implementation phases and tasks, when available.
+   Once present, it supersedes `MIGRATION.md` for task sequencing.
 
-The intended source layout is:
+If additional module-specific instructions exist in nested `AGENTS.md` files, follow those instructions for the relevant directories.
 
-```text
-src/
-├── main.rs       # CLI parsing, prompting, and command dispatch
-├── lib.rs        # public library module declarations
-├── client.rs     # Unix-socket client and request/response transport
-├── server.rs     # listener, framing, and request dispatch
-├── store.rs      # SecretStore, encryption, lock state, and TTL
-└── protocol.rs   # shared Request and Response definitions
-```
+### Documentation Authority
 
-Keep `Request` and `Response` defined once in `protocol.rs` and shared by both
-client and server.
+Use the following authority order:
 
-When `src/lib.rs` exists:
+1. Explicitly approved project requirements.
+2. `DESIGN.md` — Architectural decisions.
+3. `IMPLEMENTATION_PLAN.md` — Approved implementation sequence (or
+   `MIGRATION.md` until it exists).
+4. `README.md` — Project description and usage.
+5. Source code — Current implementation.
 
-- Declare modules that are used by the binary as `pub mod ...` in `lib.rs`.
-- Inside library modules, refer to sibling modules through `crate::...`.
-- In `main.rs`, import the library crate through `secretd::...`.
+Existing source code must not be assumed to represent the intended architecture.
 
-Do not duplicate protocol enums or create parallel client/server message
-definitions.
+When documentation conflicts, do not silently choose one interpretation. Identify the conflict and request clarification or document a proposed resolution.
 
-Keep responsibilities separated:
+---
 
-- `main.rs` should parse arguments, collect interactive input, call the
-  appropriate client/server function, and render the result.
-- `client.rs` should handle socket connection, framing, serialization, and
-  response decoding. It should not implement store policy.
-- `server.rs` should accept connections, decode requests, call the store, and
-  encode responses. It should not duplicate store logic.
-- `store.rs` should own secret state, encryption/decryption, lock state, and
-  expiry behavior. It should not perform socket I/O or CLI prompting.
-- `protocol.rs` should contain transport data types, not business logic.
+## 3. Architectural Principles
 
-Keep public APIs small. When changing a function signature, update every
-caller and relevant documentation in the same change.
+All implementations must preserve these principles.
 
-## 5. Async and IPC rules
+### 3.1 Separation of Responsibilities
 
-- Use Tokio for asynchronous Unix sockets and task management.
-- Use `tokio::net::UnixStream` and `tokio::net::UnixListener`; do not mix in
-  `std::os::unix::net::UnixStream` for the async transport.
-- Treat Unix sockets as byte streams. A single `read()` is not guaranteed to
-  return a complete request.
-- Use explicit length-prefixed framing with a documented byte order and a
-  fixed maximum frame size. Reject oversized frames before allocating or
-  decoding their full payload.
-- Use `read_exact` for fixed headers and payloads, and `write_all` for output.
-- Use the same serialization format in both directions. If the protocol uses
-  bincode, both client and server must use bincode for requests and responses.
-  Never serialize one direction as JSON while deserializing it as bincode.
-- Handle EOF, truncated frames, malformed payloads, unsupported requests, and
-  client disconnects without crashing the daemon.
-- Use one request and one response per connection for the initial protocol
-  unless a documented requirement calls for persistent connections.
-- Do not hold a store lock while performing socket I/O.
-- Do not hold a synchronous mutex guard across `.await`.
-- Keep spawned task errors contained and logged safely; one bad client must
-  not terminate the listener.
+Keep the following subsystems independent:
 
-## 6. Secret handling and security
+- Cryptographic subsystem.
+- Vault subsystem.
+- Authentication subsystem.
+- Daemon/session subsystem.
+- IPC subsystem.
+- CLI subsystem.
 
-Secrets include master passwords, cached values, decrypted values, session
-keys, and temporary plaintext buffers.
+Authentication providers must not implement vault encryption.
 
-- Never print, log, trace, debug-format, or include secrets in error messages.
-- Never put secrets in CLI arguments, process titles, filenames, or socket
-  paths.
-- Do not log serialized request or response bodies.
-- Do not add telemetry or external network calls that could disclose secret
-  metadata or values.
-- Use an OS-backed cryptographically secure random generator for session
-  keys and nonces.
-- Use a maintained, well-reviewed authenticated-encryption (AEAD) crate.
-  Never design or implement a cipher or KDF yourself.
-- Do not use the master password directly as an encryption key.
-- If password-derived verification or key derivation is needed, use a
-  purpose-built, appropriately parameterized password KDF and document its
-  role. Keep password verification distinct from the random per-session
-  encryption key unless the design explicitly specifies otherwise.
-- Authenticate ciphertext and reject tampered data.
-- Use a fresh nonce as required by the selected AEAD algorithm; never reuse a
-  nonce with the same key.
-- Minimize plaintext copies. Use zeroization support for keys and sensitive
-  buffers where practical, while documenting limits imposed by Rust strings,
-  serialization, and library APIs.
-- Do not claim that in-memory encryption protects against an attacker who can
-  inspect or control the daemon process or execute code as the same user.
-- Do not weaken security checks merely to make a test pass.
+Vault storage must not depend on specific authentication methods.
 
-### Lock and unlock
+The cryptographic subsystem must not depend on CLI or daemon implementation details.
 
-- The server, not an individual client, is authoritative for locked/unlocked
-  state.
-- `Set` and `Get` must be rejected while locked.
-- `Unlock` must actually verify the configured authentication material; do
-  not leave placeholder logic that always succeeds.
-- Failed unlock attempts must not transition the store to an unlocked state.
-- `Lock` must make all cached values unavailable and clear sensitive state
-  according to the design.
-- Define and test what happens when the server starts, is locked, is unlocked,
-  or is locked again. Do not assume that generating a random session key at
-  startup automatically defines a correct master-password verification
-  scheme.
+### 3.2 Key Hierarchy
 
-## 7. Store and TTL rules
+Preserve the established key hierarchy:
 
-- Store values encrypted, not as plaintext in the main map.
-- Use a monotonic clock such as `tokio::time::Instant` or `std::time::Instant`
-  for in-process expiry.
-- Do not serialize `Instant`; it is runtime-only state.
-- Check expiry synchronously as part of `Get` before decrypting or returning a
-  value.
-- A background cleanup task may reclaim expired entries, but it is not the
-  correctness mechanism.
-- Replacing a key should reset its TTL.
-- Keep the initial TTL policy simple and consistent with `README.md` and
-  `DESIGN.md`; do not introduce per-entry TTL or persistence without an explicit
-  requirement.
-- Avoid unnecessary secret copies when moving values between the CLI, client,
-  protocol, and store.
+- MASTERKEYS
+- Master KEK
+- INTERNALMASTERKEY (IMK)
+- VEK
+- Profile KEKs
+- Additional DEKs/KEKs where required
 
-## 8. Socket lifecycle and permissions
+Do not derive IMK or VEK directly from user passwords.
 
-- Bind only to a Unix domain socket in a user-owned runtime directory.
-- Prefer a path below `$XDG_RUNTIME_DIR` when available; document the fallback
-  behavior.
-- Restrict socket and containing-directory permissions to the owning user
-  (normally socket mode `0600` and directory mode `0700`).
-- Do not blindly remove an existing socket path. Inspect the existing
-  filesystem object and refuse to unlink a regular file, symlink, or other
-  unexpected object.
-- Handle an already-running server cleanly.
-- Clean up the socket path on graceful shutdown, without deleting a path that
-  the process does not own.
-- Do not require systemd. The target service manager in the motivating setup
-  is GNU Shepherd; service examples should be compatible with Shepherd.
-- Avoid assuming a graphical session or desktop password prompt is available.
+Use cryptographically secure random generation for internal keys.
 
-## 9. CLI and user interaction
+### 3.3 Independent Authentication Profiles
 
-The intended command family is:
+This is a fundamental architectural invariant.
 
-```text
-secretd server [--socket PATH] [--ttl SECONDS]
-secretd unlock
-secretd lock
-secretd set KEY
-secretd get KEY
-```
+Every enabled authentication profile must independently recover the same IMK.
 
-The exact argument spelling may evolve, but keep the behavior aligned with
-`README.md` and `DESIGN.md`.
+Multiple profiles must operate using OR logic.
 
-- Prompt for passwords and secret values without echo when using an
-  interactive terminal.
-- Do not print secret values for debugging.
-- For `get`, write only the retrieved secret to stdout on success so shell
-  scripts can consume it. Send status and diagnostic messages to stderr.
-- Detect missing TTY/non-interactive input and fail clearly rather than
-  hanging.
-- Do not assume `rpassword` is a GUI prompt; it is for terminal input.
-- Do not add a GUI dependency merely to obtain a password prompt unless the
-  user explicitly requests a graphical workflow.
+Multiple authentication factors within a profile must operate using AND logic by default.
 
-## 10. Dependencies and implementation choices
+Adding, modifying or removing a profile must not invalidate other profiles.
 
-- Prefer maintained crates with clear security and maintenance records.
-- Check the current crate API and version before using a dependency; do not
-  rely on remembered APIs or invent methods/types.
-- Avoid deprecated APIs and unnecessary dependencies.
-- Keep dependencies focused. Explain why a new dependency is needed.
-- Do not introduce platform-specific functionality beyond the Linux/Unix
-  scope without documenting the portability impact.
-- Do not run external commands to implement functionality that should be
-  handled by the Rust library, unless the design explicitly requires it.
-- Preserve the project's Guix-friendly build approach: do not assume a
-  systemd-based host or a package manager other than the project's configured
-  Rust/Cargo toolchain.
+Changing authentication credentials must not require re-encrypting vault entries.
 
-## 11. Error handling and observability
+MASTERKEYS must remain an independent recovery mechanism.
 
-- Return structured protocol errors for expected failures such as locked
-  store, invalid password, missing key, expired key, malformed request, and
-  oversized frame.
-- Reserve process-level errors for startup or unrecoverable server failures.
-- Do not use `expect()` or `unwrap()` on data received from a client or other
-  fallible runtime operations.
-- Avoid panics in request handlers.
-- Error messages should be useful but must not reveal passwords, values,
-  ciphertext, keys, or sensitive request contents.
-- Use stderr for diagnostics. Keep stdout machine-readable for successful
-  `get` operations.
-- Do not log every routine successful secret operation unless there is a
-  specific, privacy-preserving reason.
+Never introduce an implementation that violates these invariants for convenience.
 
-## 12. Testing expectations
+### 3.4 Encryption Independence
 
-For every behavior change, add or update tests at the appropriate level.
+Vault encryption must remain independent of authentication mechanisms.
 
-At minimum, maintain tests for:
+Changing passwords, fingerprints, Bluetooth devices or hardware authentication credentials must not require re-encrypting the actual vault entries.
 
-- Store starts locked (or the explicitly documented initial state).
-- Correct unlock succeeds; incorrect unlock fails.
-- `Set` and `Get` are rejected while locked.
-- Set/get works across separate client connections.
-- Missing keys return a structured error.
-- Expired keys are never returned.
-- Replacing a key resets its expiry.
-- Lock clears or invalidates cached values.
-- Ciphertext tampering is detected.
-- Nonce generation follows the selected AEAD requirements.
-- Client and server agree on protocol encoding and framing.
-- Partial, truncated, malformed, and oversized frames are rejected safely.
-- Concurrent clients do not corrupt store state.
-- Socket permissions and stale-path handling are safe.
-- Secret values do not appear in captured logs or error output.
+Only the affected key-wrapping material should need modification.
 
-Prefer deterministic tests. Use Tokio's paused-time facilities where suitable
-for TTL tests. Do not add flaky tests based on arbitrary sleeps when a
-controllable clock or synchronization primitive can be used.
+---
 
-Run the relevant checks after changes, preferably:
+## 4. Security Rules
 
-```sh
+Security requirements are mandatory.
+
+### 4.1 Cryptography
+
+- Never implement cryptographic primitives manually.
+- Use established and maintained cryptographic libraries.
+- Use authenticated encryption.
+- Use secure random number generation.
+- Use appropriate KDFs.
+- Validate all cryptographic parameters.
+- Authenticate security-sensitive metadata.
+- Never reuse nonces where the selected algorithm prohibits it.
+- Never weaken cryptographic parameters merely to improve performance without an approved security review.
+
+### 4.2 Secret Handling
+
+- Never log passwords, keys or decrypted secrets.
+- Never persist plaintext passwords.
+- Never expose passwords through command-line arguments.
+- Minimize plaintext lifetime.
+- Zeroize sensitive temporary buffers.
+- Use protected memory where practical.
+- Avoid unnecessary copies of secrets.
+- Do not expose secret values through error messages or debug formatting.
+
+Use suitable Rust facilities such as `zeroize` and `secrecy` where appropriate.
+
+Remember that ordinary Rust ownership and dropping do not automatically guarantee secure memory erasure.
+
+### 4.3 Authentication
+
+- Never treat fingerprint data as encryption key material.
+- Never treat Bluetooth proximity alone as authentication.
+- Use cryptographic challenge-response for external devices.
+- Protect against replay attacks.
+- Validate authentication provider results.
+- Implement authentication failure handling.
+- Prevent accidental deletion of the final recovery mechanism.
+
+### 4.4 IPC
+
+- Validate all client requests.
+- Enforce socket permissions.
+- Verify client peer credentials.
+- Apply message size limits.
+- Avoid exposing secrets through IPC diagnostics.
+- Separate authentication from authorization.
+
+---
+
+## 5. Rust Development Standards
+
+### 5.1 Current Rust Ecosystem
+
+Use current, maintained and stable Rust libraries and APIs.
+
+Before adding or replacing dependencies:
+
+1. Check the latest stable release.
+2. Verify maintenance status.
+3. Check security advisories.
+4. Review official documentation.
+5. Verify compatibility with the project's Rust toolchain.
+6. Avoid deprecated APIs.
+
+Do not rely on remembered crate APIs or outdated examples.
+
+### 5.2 Dependency Management
+
+- Prefer established libraries.
+- Avoid unnecessary dependencies.
+- Do not introduce duplicate functionality.
+- Explain the purpose of new dependencies.
+- Keep `Cargo.toml` organized.
+- Commit compatible `Cargo.lock` changes where appropriate.
+- Do not arbitrarily upgrade unrelated dependencies.
+
+### 5.3 Code Quality
+
+- Use idiomatic Rust.
+- Prefer explicit types and error handling.
+- Avoid unnecessary `unwrap()` and `expect()`.
+- Avoid unnecessary `unsafe`.
+- Document security-sensitive operations.
+- Keep functions focused.
+- Avoid unnecessary global mutable state.
+- Avoid circular module dependencies.
+
+### 5.4 Asynchronous Programming
+
+Use Tokio for asynchronous daemon and IPC operations.
+
+Do not mix synchronous and asynchronous socket APIs accidentally.
+
+Avoid blocking the Tokio runtime with expensive operations.
+
+Password KDF operations should run through an appropriate blocking execution mechanism with bounded concurrency.
+
+---
+
+## 6. Repository and Module Management
+
+Follow the architecture defined in `DESIGN.md`.
+
+Do not introduce arbitrary module structures without justification.
+
+Maintain separation between:
+
+- `crypto/`
+- `vault/`
+- `auth/`
+- `daemon/`
+- `ipc/`
+- `cli/`
+
+Module responsibilities must remain clear.
+
+Do not move security-sensitive logic into unrelated modules merely to simplify implementation.
+
+Before introducing a new module:
+
+1. Identify its responsibility.
+2. Identify its dependencies.
+3. Check for existing functionality.
+4. Ensure it does not create circular dependencies.
+
+---
+
+## 7. Implementation Workflow
+
+Work incrementally.
+
+Do not attempt to implement the entire project in one large change.
+
+For every task:
+
+### Step 1 — Understand
+
+- Read relevant documentation.
+- Inspect existing source code.
+- Identify existing reusable functionality.
+- Identify dependencies and affected modules.
+
+### Step 2 — Plan
+
+- Define the intended changes.
+- Identify affected interfaces.
+- Identify security implications.
+- Identify migration requirements.
+- Identify tests.
+
+### Step 3 — Implement
+
+- Make focused changes.
+- Preserve existing functionality unless replacement is intentional.
+- Follow module boundaries.
+- Avoid unrelated refactoring.
+
+### Step 4 — Validate
+
+Run the applicable checks:
+
+```bash
 cargo fmt --check
 cargo check
+cargo clippy --all-targets --all-features
 cargo test
-cargo clippy --all-targets --all-features -- -D warnings
 ```
 
-If a command cannot be run in the current environment, state that explicitly
-and do not claim it passed.
+Run additional security and integration tests where applicable.
 
-## 13. Documentation and change discipline
+Do not claim a test passed unless it was actually executed successfully.
 
-- Update `README.md` when user-visible behavior, CLI syntax, configuration,
-  requirements, or limitations change.
-- Update `DESIGN.md` when architecture, protocol, cryptographic lifecycle,
-  concurrency, or security decisions change.
-- Keep examples consistent with actual function signatures and enum variants.
-- Do not document a feature as implemented until it exists and is tested.
-- Distinguish requirements, design decisions, and implemented behavior.
-- Keep changes focused; avoid unrelated refactoring.
-- Do not overwrite user changes or discard existing work.
-- Before changing a public interface, search for all call sites and update them
-  together.
-- When reporting completion, summarize changed files, important design
-  choices, tests actually run, and any remaining gaps.
+### Step 5 — Review
 
-## 14. Current known design decisions to resolve
+Review the changes for:
 
-Before treating the project as production-ready, ensure the following are
-settled and documented:
+- Architectural consistency.
+- Cryptographic correctness.
+- Secret exposure.
+- Error handling.
+- Resource management.
+- Concurrency issues.
+- Regression risks.
 
-1. **Master-password lifecycle:** How is the password verifier established,
-   stored, and checked across server starts while the encryption key remains
-   random and session-specific?
-2. **Initial state:** Does the server start locked, and how is first-time
-   provisioning performed?
-3. **Lock semantics:** Does locking clear all entries and require clients to
-   repopulate them, or is any alternative explicitly justified?
-4. **Unlock lease:** Is unlocked state indefinite until `lock`, or does it
-   expire after a configured period?
-5. **Authentication of local clients:** Is filesystem ownership and socket
-   permissions sufficient for the intended same-user threat model, or is
-   additional peer-credential checking required?
-6. **CLI output:** Confirm exact stdout/stderr and exit-code behavior for
-   scripts.
+### Step 6 — Report
 
-Do not silently invent answers to these product/security questions. Propose a
-clear option and explain the trade-offs when implementation requires a choice.
+Summarize:
+
+1. What was implemented.
+2. Files changed.
+3. Architectural decisions.
+4. Dependencies added or modified.
+5. Tests executed and their results.
+6. Known limitations.
+7. Remaining work.
+
+---
+
+## 8. Cryptographic Change Control
+
+Changes affecting the following require explicit architectural review:
+
+- Key hierarchy.
+- IMK lifecycle.
+- VEK lifecycle.
+- KEK derivation.
+- Authentication profile wrapping.
+- Multi-factor key combination.
+- Key rotation.
+- Encryption algorithms.
+- Vault file format.
+- Master recovery mechanism.
+
+Do not silently change these designs.
+
+If an implementation problem requires a different cryptographic construction:
+
+1. Explain the problem.
+2. Explain the proposed alternative.
+3. Describe its security implications.
+4. Identify migration requirements.
+5. Obtain approval before implementing the change.
+
+Never invent a custom cryptographic construction to bypass an implementation difficulty.
+
+---
+
+## 9. Testing Requirements
+
+Tests are mandatory, particularly for security-sensitive functionality.
+
+### 9.1 Cryptographic Tests
+
+Test:
+
+- Key generation.
+- Key derivation.
+- Encryption/decryption.
+- Key wrapping/unwrapping.
+- Invalid keys.
+- Invalid ciphertext.
+- Authentication tag validation.
+- Nonce handling.
+- Secret-sharing reconstruction.
+
+### 9.2 Authentication Tests
+
+Test:
+
+- Successful authentication.
+- Failed authentication.
+- Multiple independent profiles.
+- AND authentication.
+- OR authentication.
+- Profile addition.
+- Profile deletion.
+- Profile revocation.
+- Credential replacement.
+- Recovery through MASTERKEYS.
+
+### 9.3 Vault Tests
+
+Test:
+
+- Initialization.
+- Persistence.
+- Loading.
+- Entry creation.
+- Entry modification.
+- Entry deletion.
+- Backup.
+- Restoration.
+- Corruption detection.
+
+### 9.4 Security Invariant Tests
+
+Always verify:
+
+1. Every valid profile recovers the same IMK.
+2. Removing one profile does not invalidate other profiles.
+3. Profile password changes do not require entry re-encryption.
+4. MASTERKEYS remain a valid recovery mechanism.
+5. Locked vaults cannot serve secret retrieval requests.
+6. Invalid authentication cannot unlock the vault.
+7. Tampered encrypted data cannot be silently accepted.
+
+---
+
+## 10. Prohibited Practices
+
+The following practices are prohibited:
+
+- Storing plaintext passwords in persistent files.
+- Hardcoding cryptographic keys.
+- Deriving IMK directly from user passwords.
+- Using weak or obsolete cryptographic algorithms.
+- Implementing custom encryption algorithms.
+- Using raw fingerprint data as encryption keys.
+- Trusting Bluetooth presence without cryptographic authentication.
+- Logging secret values.
+- Ignoring authentication failures.
+- Removing recovery mechanisms without validation.
+- Silently changing vault formats.
+- Making incompatible protocol changes without versioning.
+- Using deprecated APIs when maintained alternatives exist.
+- Suppressing compiler warnings to hide implementation problems.
+- Marking incomplete security features as implemented.
+- Claiming security properties that have not been verified.
+
+---
+
+## 11. Existing Code and Refactoring Policy
+
+The existing `secretd` implementation may contain earlier architectural experiments.
+
+Do not assume that existing code must be retained.
+
+For every existing component:
+
+1. Evaluate its architectural suitability.
+2. Evaluate its security properties.
+3. Evaluate its compatibility with current Rust APIs.
+4. Retain it if appropriate.
+5. Refactor it if necessary.
+6. Replace it if it conflicts with the approved design.
+
+Avoid preserving poor architectural decisions merely to minimize code changes.
+
+However, do not discard useful working infrastructure without justification.
+
+---
+
+## 12. Documentation Maintenance
+
+Keep documentation synchronized with implementation.
+
+Update relevant documentation when:
+
+- An architectural decision changes.
+- A public interface changes.
+- A module responsibility changes.
+- A dependency is introduced.
+- A persistent format changes.
+- An implementation phase is completed.
+- A security limitation is discovered.
+
+Do not claim that a feature is implemented merely because its interface or data structure exists.
+
+Clearly distinguish:
+
+- Planned.
+- In progress.
+- Implemented.
+- Tested.
+- Security reviewed.
+
+---
+
+## 13. Autonomous Agent Behaviour
+
+When operating autonomously:
+
+- Follow `IMPLEMENTATION_PLAN.md` in its defined sequence.
+- Work only on the assigned task unless explicitly authorized to expand scope.
+- Do not skip foundational phases.
+- Do not independently redesign approved architecture.
+- Do not introduce speculative features.
+- Do not create unnecessary abstractions.
+- Do not silently change requirements.
+- Do not conceal incomplete work.
+- Do not mark a task complete without its acceptance tests.
+
+If requirements are ambiguous, identify the ambiguity before making security-sensitive assumptions.
+
+If a blocker is encountered, report the blocker and propose alternatives rather than implementing an unreviewed workaround.
+
+When possible, complete a coherent, testable unit of work before stopping.
+
+---
+
+## 14. Definition of Done
+
+A task is complete only when:
+
+- Its implementation matches the approved design.
+- Relevant tests have been added.
+- Applicable tests pass.
+- Formatting and linting have been checked.
+- Security implications have been reviewed.
+- Documentation has been updated where necessary.
+- No known architectural invariant has been violated.
+- Remaining limitations have been documented.
+
+---
+
+## 15. Final Directive
+
+The central objective of `secretd` is:
+
+**One encrypted vault, one stable internal key hierarchy, multiple independent authentication paths.**
+
+Every implementation decision must preserve this objective.
+
+Security and architectural correctness take precedence over convenience, speed and premature optimization.
+
+When uncertain, prefer the simplest well-understood design that preserves the established security invariants.
+
+Never sacrifice the cryptographic architecture merely to make an implementation easier.

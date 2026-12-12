@@ -1,10 +1,10 @@
 # AGENTS.md
 # secretd — Autonomous Coding Agent Instructions
 
-> **Start here:** implement the new requirements starting from
-> [`MIGRATION.md`](MIGRATION.md). The existing source is an unfinished
-> prototype of the earlier in-memory secret-cache design and must be migrated,
-> not assumed correct.
+> **Start here:** implement and extend the new requirements following
+> [`MIGRATION.md`](MIGRATION.md). The core migration (Phases 1–7) is complete
+> and tested; `MIGRATION.md` tracks the remaining work (additional
+> authentication providers, memory locking, security review).
 
 ## 1. Project Identity
 
@@ -35,9 +35,9 @@ Before making any changes, read and understand the following project documents:
 2. `DESIGN.md` — Authoritative technical architecture and design.
 3. `AGENTS.md` — Development instructions and constraints.
 4. `MIGRATION.md` — Migration and implementation sequencing plan. **This is the
-   starting point for implementing the new requirements.** The repository
-   currently contains an unfinished prototype of the earlier in-memory
-   secret-cache design; follow `MIGRATION.md` to move it to this design.
+   starting point for extending the new requirements.** The earlier in-memory
+   secret-cache prototype has been replaced; `MIGRATION.md` records what is
+   implemented and what remains.
 5. `IMPLEMENTATION_PLAN.md` — Implementation phases and tasks, when available.
    Once present, it supersedes `MIGRATION.md` for task sequencing.
 

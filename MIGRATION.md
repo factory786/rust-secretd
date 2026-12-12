@@ -6,13 +6,10 @@
 **Authority:** `README.md`, `DESIGN.md`, `AGENTS.md` (in that order of detail;
 see `AGENTS.md` §2 for the full authority order)
 
-> **Start here.** The repository currently contains an *unfinished prototype* of
-> the old design: a short-lived, in-memory, plaintext key/value cache. The new
-> requirements describe a persistent, encrypted password-manager vault with a
-> hierarchical key system and multiple independent authentication profiles.
-> This document explains the gap, states what may be reused, and defines the
-> order in which the new system must be built. Do not implement new
-> functionality before completing the corresponding phase below.
+> **Status (updated):** The migration has been executed for the core design.
+> Phases 1–7 are implemented and tested (see §16). Phase 8 (non-password
+> providers) and the remaining parts of Phase 9 (memory locking, formal
+> security review) are outstanding.
 
 ---
 
@@ -577,26 +574,39 @@ do not claim the new system is implemented or secure.
 
 ---
 
-## 16. Kickoff checklist
+## 16. Progress checklist
 
-- [ ] Read `README.md`, `DESIGN.md`, `AGENTS.md`, and this file.
-- [ ] Phase 1: restructure modules, delete `src/main1.rs`, define types/errors,
-      keep the tree compiling.
-- [ ] Phase 2: crypto subsystem with tests.
-- [ ] Phase 3: encrypted vault + atomic persistence.
-- [ ] Phase 4: MASTERKEYS and key hierarchy.
-- [ ] Phase 5: password profiles (AND/OR, same IMK).
-- [ ] Phase 6: profile lifecycle + deletion safety.
-- [ ] Phase 7: daemon, secure IPC, full CLI.
-- [ ] Phase 8: additional auth providers (or explicitly deferred as planned).
-- [ ] Phase 9: hardening, invariant tests, security review.
-- [ ] Update `README.md`/`DESIGN.md` and record actual test results.
+- [x] Read `README.md`, `DESIGN.md`, `AGENTS.md`, and this file.
+- [x] Phase 1: module restructure, `src/main1.rs` removed, types/errors defined.
+- [x] Phase 2: crypto subsystem (`argon2`, `hkdf`, `chacha20poly1305`,
+      `zeroize`, n-of-n sharing) with tests.
+- [x] Phase 3: encrypted vault, versioned format, atomic persistence,
+      backup/restore, corruption detection.
+- [x] Phase 4: MASTERKEYS and key hierarchy (IMK/VEK wrapping).
+- [x] Phase 5: password profiles (single- and multi-factor AND, OR across
+      profiles, same IMK).
+- [x] Phase 6: profile lifecycle (add/change password/delete/enable/disable)
+      and final-recovery safety.
+- [x] Phase 7: daemon, peer-checked Unix socket, framed IPC, inactivity lock,
+      retry limiting, full CLI.
+- [ ] Phase 8: fingerprint/Bluetooth/hardware/FIDO2/TPM providers (planned;
+      trait defined, password provider implemented).
+- [ ] Phase 9 (partial): core dumps disabled and keys zeroized; memory locking
+      (`mlock`) and formal security review still outstanding.
+- [x] Update `README.md`/`DESIGN.md` and record actual test results.
 
 ---
 
-## 17. Environment note
+## 17. Validation status
 
-No Rust toolchain (`cargo`/`rustc`) is available in the environment where this
-migration plan was prepared, so the current prototype was assessed by reading
-the source, not by compiling or testing it. Every phase must be validated in an
-environment with the project's Rust toolchain before its gate is marked passed.
+The migration plan was originally prepared without a Rust toolchain. The
+implementation has since been built and validated with Rust 1.85.1:
+
+- `cargo fmt --check` passes.
+- `cargo clippy --all-targets --all-features -- -D warnings` passes.
+- `cargo test` passes (crypto, vault, IPC, daemon end-to-end).
+- Manual CLI end-to-end: init, server, unlock (MASTERKEYS and multi-factor
+  profile), entry add/get, backup, lock enforcement, graceful stop.
+
+Remaining validation for later phases: platform authentication providers,
+memory-locking behavior, and a formal security review.

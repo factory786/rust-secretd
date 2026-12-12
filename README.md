@@ -1,10 +1,25 @@
 # Secure Password Manager Daemon — Requirements
 
-> **Implementation status:** This document describes the new target
-> requirements. The repository still contains an unfinished prototype of the
-> earlier in-memory secret-cache design. **Start implementation from
-> [`MIGRATION.md`](MIGRATION.md)**, which maps the existing code to this
-> requirement and defines the order in which it must be built.
+> **Implementation status:** This document describes the target requirements.
+> The core design is implemented; see the status section below and
+> [`MIGRATION.md`](MIGRATION.md) for the phase plan and remaining work.
+
+## Implementation status
+
+The core design is implemented and tested:
+
+- Versioned encrypted vault with atomic persistence and backup/restore.
+- MASTERKEYS (Argon2id → Master KEK → IMK → VEK → entries, XChaCha20-Poly1305).
+- Independent password authentication profiles; single-factor and multi-factor
+  AND profiles; OR across profiles; profile enable/disable/delete/password change.
+- Daemon over a permission-restricted Unix socket with peer-credential checks,
+  length-prefixed framing, inactivity auto-lock and retry limiting.
+- CLI for `init`, `server start|stop|status`, `unlock`, `lock`, `vault`,
+  `entry`, and `profile`.
+
+Planned but not yet implemented: fingerprint, Bluetooth, hardware, FIDO2 and
+TPM providers; memory locking (`mlock`); encrypted on-disk search index. See
+`MIGRATION.md` for the phase plan and remaining work.
 
 ## 1. Objective
 
@@ -242,3 +257,38 @@ The design shall permit future integration with:
 - Biometric services.
 - Bluetooth authenticated devices.
 - Other secure authentication mechanisms.
+
+## 12. Usage and implementation notes
+
+Build and run:
+
+```sh
+cargo build --release
+secretd init --vault ~/.local/share/secretd/vault.bin
+secretd server start --vault ~/.local/share/secretd/vault.bin
+```
+
+In another terminal:
+
+```sh
+secretd unlock
+secretd entry add --title mail --username alice
+secretd entry get <ID>            # prints only the secret to stdout
+secretd entry list
+secretd profile add --name laptop --factors 1
+secretd lock
+secretd unlock --profile <PROFILE_ID>
+secretd server stop
+```
+
+Default paths: socket `$XDG_RUNTIME_DIR/secretd.sock` (fallback
+`/tmp/secretd-<uid>.sock`); vault `$XDG_DATA_HOME/secretd/vault.bin` (fallback
+`$HOME/.local/share/secretd/vault.bin`). Passwords are read from a terminal
+without echo and are never accepted as command-line arguments. `get` writes
+only the requested value to stdout; status and diagnostics go to stderr.
+
+Known limitations: only password authentication is implemented; fingerprint,
+Bluetooth, hardware, FIDO2 and TPM providers are planned. Memory locking
+(`mlock`) is not applied; core dumps are disabled and keys are zeroized on
+lock. Search operates on decrypted in-memory entries while the vault is
+unlocked.

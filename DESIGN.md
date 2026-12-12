@@ -11,10 +11,16 @@
 ---
 
 > **Migration note:** This design supersedes the earlier ephemeral
-> secret-cache design. The current source tree is a prototype that does not yet
-> implement this architecture. **Start implementation from
-> [`MIGRATION.md`](MIGRATION.md)**, which maps the existing code to this design
-> and defines the build order and phase gates.
+> secret-cache design. The core architecture is implemented; see the
+> implementation-status note below and [`MIGRATION.md`](MIGRATION.md) for
+> remaining work and phase gates.
+
+> **Implementation status:** The initial implementation follows this design for
+> the core subsystems. Concrete choices: bincode 1.3 with `u32` big-endian
+> length-prefixed framing (16 MiB maximum); Argon2id (m=19456 KiB, t=2, p=1);
+> HKDF-SHA-256; XChaCha20-Poly1305; n-of-n XOR secret sharing for AND factors.
+> Fingerprint, Bluetooth, hardware, FIDO2 and TPM providers, memory locking, and
+> an encrypted search index are not yet implemented.
 
 # 1. Introduction
 
@@ -1450,6 +1456,11 @@ The same IMK and vault contents must remain accessible throughout these operatio
 # 18. Dependency and Technology Policy
 
 The implementation shall use maintained Rust libraries.
+
+The initial implementation selects: `tokio`, `clap`, `serde`, `bincode` 1.3,
+`argon2` 0.5, `chacha20poly1305` 0.10, `hkdf` 0.12, `sha2` 0.10, `zeroize` 1,
+`thiserror` 2, `rand` 0.8, `rpassword` 7, and `libc` 0.2. Later phases may add a
+reviewed secret-sharing crate and a file-locking crate.
 
 Potential initial dependencies:
 

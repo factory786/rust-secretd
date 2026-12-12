@@ -1,0 +1,150 @@
+use std::path::Path;
+use std::time::Duration;
+
+use secretd::ipc::client;
+use secretd::ipc::protocol::{Command, ProtocolError, Request, ResponseData, UnlockMethod};
+use secretd::vault::entry::EntryInput;
+use secretd::vault::store::Vault;
+use secretd::PROTOCOL_VERSION;
+use tempfile::tempdir;
+
+async fn wait_for_socket(path: &Path) {
+    for _ in 0..200 {
+        if tokio::net::UnixStream::connect(path).await.is_ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("server did not start listening");
+}
+
+async fn send(path: &Path, command: Command) -> Result<ResponseData, ProtocolError> {
+    let request = Request {
+        version: PROTOCOL_VERSION,
+        request_id: "test".into(),
+        command,
+    };
+    client::send_request(path, &request).await.unwrap().result
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_end_to_end() {
+    let dir = tempdir().unwrap();
+    let vault_path = dir.path().join("vault.bin");
+    let socket_path = dir.path().join("secretd.sock");
+    Vault::create(&vault_path, "master").unwrap();
+
+    let handle = tokio::spawn(secretd::daemon::run_server(
+        vault_path.clone(),
+        socket_path.clone(),
+        0,
+    ));
+    wait_for_socket(&socket_path).await;
+
+    let input = EntryInput {
+        title: "mail".into(),
+        username: "user".into(),
+        password: "p".into(),
+        url: String::new(),
+        notes: String::new(),
+        attributes: Default::default(),
+    };
+
+    // Locked vault rejects secret operations.
+    assert!(send(&socket_path, Command::EntryAdd(input.clone()))
+        .await
+        .is_err());
+
+    // Unlock with MASTERKEYS.
+    assert!(matches!(
+        send(
+            &socket_path,
+            Command::Unlock(UnlockMethod::Master {
+                password: "master".into()
+            })
+        )
+        .await
+        .unwrap(),
+        ResponseData::Ok
+    ));
+
+    let id = match send(&socket_path, Command::EntryAdd(input)).await.unwrap() {
+        ResponseData::EntryId(id) => id,
+        _ => panic!("expected entry id"),
+    };
+
+    match send(&socket_path, Command::EntryGet { id: id.clone() })
+        .await
+        .unwrap()
+    {
+        ResponseData::Entry(view) => assert_eq!(view.password, "p"),
+        _ => panic!("expected entry"),
+    }
+
+    // Lock, then retrieval must fail.
+    send(&socket_path, Command::Lock).await.unwrap();
+    assert!(send(&socket_path, Command::EntryGet { id }).await.is_err());
+
+    // Stop the daemon and verify socket cleanup.
+    send(&socket_path, Command::Stop).await.unwrap();
+    let joined = tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .unwrap();
+    assert!(joined.is_ok());
+    assert!(!socket_path.exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_clients_do_not_corrupt_store() {
+    let dir = tempdir().unwrap();
+    let vault_path = dir.path().join("vault.bin");
+    let socket_path = dir.path().join("secretd.sock");
+    Vault::create(&vault_path, "master").unwrap();
+
+    let handle = tokio::spawn(secretd::daemon::run_server(
+        vault_path,
+        socket_path.clone(),
+        0,
+    ));
+    wait_for_socket(&socket_path).await;
+    send(
+        &socket_path,
+        Command::Unlock(UnlockMethod::Master {
+            password: "master".into(),
+        }),
+    )
+    .await
+    .unwrap();
+
+    let mut tasks = Vec::new();
+    for index in 0..8 {
+        let socket = socket_path.clone();
+        tasks.push(tokio::spawn(async move {
+            let input = EntryInput {
+                title: format!("t{index}"),
+                username: "u".into(),
+                password: format!("p{index}"),
+                url: String::new(),
+                notes: String::new(),
+                attributes: Default::default(),
+            };
+            send(&socket, Command::EntryAdd(input)).await
+        }));
+    }
+    for task in tasks {
+        assert!(matches!(
+            task.await.unwrap().unwrap(),
+            ResponseData::EntryId(_)
+        ));
+    }
+
+    match send(&socket_path, Command::EntryList).await.unwrap() {
+        ResponseData::Entries(list) => assert_eq!(list.len(), 8),
+        _ => panic!("expected entries"),
+    }
+
+    send(&socket_path, Command::Stop).await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .unwrap();
+}

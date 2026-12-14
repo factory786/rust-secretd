@@ -59,6 +59,7 @@ manually.
 ### G1 — Module architecture ✅
 Separate `crypto`, `vault`, `auth`, `daemon`, `ipc`, and `cli` subsystems with
 clear responsibilities and no circular dependencies.
+
 **Implementation:** `src/lib.rs` declares `pub mod auth, cli, crypto, daemon, ipc, vault`; each subsystem is a directory with a `mod.rs`. Dependency direction runs `crypto` <- `vault`/`auth` <- `daemon`/`ipc` <- `cli`.
 **Tests:** Compile-time structure only; no dedicated test.
 **Commit:** `73ceae3` (core implementation).
@@ -66,12 +67,14 @@ clear responsibilities and no circular dependencies.
 ### G2 — Maintained dependency policy ✅
 Use established, maintained crates rather than hand-written primitives; remove
 prototype dependencies that conflict with the design.
+
 **Implementation:** `Cargo.toml` pins `tokio 1`, `clap 4`, `serde 1`, `bincode 1.3`, `argon2 0.5`, `chacha20poly1305 0.10`, `hkdf 0.12`, `sha2 0.10`, `zeroize 1`, `thiserror 2`, `rand 0.8`, `rpassword 7`, `libc 0.2`; dev dependency `tempfile 3`. Prototype `serde_json`/`chrono`/`dialoguer` were removed.
 **Tests:** Dependency resolution by `cargo`; no dedicated test.
 **Commit:** `73ceae3` (core implementation).
 
 ### G3 — Structured error handling ✅
 Per-subsystem error types using `thiserror`; no secret values in error output.
+
 **Implementation:** `CryptoError` (`src/crypto/mod.rs`), `VaultError` (`src/vault/store.rs`), `AuthError` (`src/auth/mod.rs`), and `ProtocolError`/`ClientError` (`src/ipc/protocol.rs`, `src/ipc/mod.rs`). `daemon/server.rs::map_vault_error` maps vault failures to protocol errors without leaking secrets.
 **Tests:** Exercised by `tests/vault.rs::tampering_is_detected` and `save_while_locked_is_rejected_and_preserves_entries`.
 **Commit:** `73ceae3` (core implementation).
@@ -82,36 +85,42 @@ Per-subsystem error types using `thiserror`; no secret values in error output.
 
 ### G4 — OS CSPRNG key generation ✅
 Generate keys, salts, nonces, and vault IDs from the operating-system CSPRNG.
+
 **Implementation:** `crypto::random_bytes<N>` (`src/crypto/mod.rs`) fills buffers from `rand::rngs::OsRng`; `Key::generate` (`src/crypto/keys.rs`) uses it; `Vault::create` uses `random_bytes::<16>()` for `vault_id`.
 **Tests:** `tests/crypto.rs::nonces_are_unique_per_encryption`; key generation is exercised by the vault tests.
 **Commit:** `73ceae3` (core implementation).
 
 ### G5 — Argon2id password KDF ✅
 Derive password-based keys with persisted, validated Argon2id parameters.
+
 **Implementation:** `KdfParams` (m=19456 KiB, t=2, p=1) and `derive_key` in `src/crypto/kdf.rs`, backed by `argon2::Argon2` in Argon2id mode.
 **Tests:** `tests/crypto.rs::kdf_is_deterministic_and_salt_sensitive`.
 **Commit:** `73ceae3` (core implementation).
 
 ### G6 — HKDF-SHA-256 derivation ✅
 Use HKDF-SHA-256 for key derivation where a KDF is required.
+
 **Implementation:** `hkdf_sha256(ikm, salt, info)` in `src/crypto/kdf.rs`; `Vault::create`/`finish_unlock` derive the VEK KEK with info `b"secretd/vek-kek"`.
 **Tests:** No dedicated HKDF test; exercised indirectly by every vault unlock test.
 **Commit:** `73ceae3` (core implementation).
 
 ### G7 — Authenticated encryption ✅
 Encrypt with XChaCha20-Poly1305 and reject tampered ciphertext.
+
 **Implementation:** `encrypt`/`decrypt` in `src/crypto/encryption.rs` use `XChaCha20Poly1305`, a fresh 24-byte nonce per encryption, and caller-supplied AAD.
 **Tests:** `tests/crypto.rs::aead_round_trip_and_tamper`.
 **Commit:** `73ceae3` (core implementation).
 
 ### G8 — Key wrapping and unwrapping ✅
 Wrap/unwrap IMK and VEK with authenticated associated data.
+
 **Implementation:** `WrappedKey { nonce, ciphertext }` plus `wrap`/`unwrap` in `src/crypto/key_wrapping.rs`; wraps a `Key` under a KEK with AAD binding.
 **Tests:** `tests/crypto.rs::key_wrap_round_trip_and_wrong_kek`.
 **Commit:** `73ceae3` (core implementation).
 
 ### G9 — n-of-n secret sharing for AND factors ✅
 Combine multiple factors within one profile using n-of-n XOR secret sharing.
+
 **Implementation:** `split`/`combine` in `src/crypto/secret_sharing.rs` implement n-of-n XOR sharing; `Key::xor_in_place` lives in `src/crypto/keys.rs`.
 **Tests:** `tests/crypto.rs::secret_sharing_requires_all_shares`, `tests/vault.rs::multi_factor_profile_requires_all_passwords`.
 **Commit:** `73ceae3` (core implementation).
@@ -119,6 +128,7 @@ Combine multiple factors within one profile using n-of-n XOR secret sharing.
 ### G10 — Zeroization of sensitive material ✅
 Zeroize password buffers, intermediate keys, and decrypted entries; usable
 keys are dropped on lock.
+
 **Implementation:** `Key` derives `Zeroize + ZeroizeOnDrop` (`src/crypto/keys.rs`); `Entry`/`EntryView` implement `Drop` to zeroize username/password/notes/attributes (`src/vault/entry.rs`); `Zeroizing` wraps plaintext during save/unlock (`src/vault/store.rs`) and CLI prompts (`src/cli/commands.rs`); the daemon zeroizes request payloads and credentials (`src/daemon/server.rs`).
 **Tests:** No direct zeroization assertion; behavior is covered by `tests/vault.rs::lock_clears_entries` and reviewed in code.
 **Commit:** `73ceae3` (core implementation).
@@ -137,6 +147,7 @@ but full IMK/VEK rotation is not exposed.
 ### G12 — Encrypted entry model ✅
 Entries with encrypted title, username, password, URL, notes, and arbitrary
 key-value attributes.
+
 **Implementation:** `Entry`, `EntryInput`, `EntrySummary`, `EntryView` in `src/vault/entry.rs`; `Vault::save` bincode-serializes each entry and encrypts it under the VEK with `aad_entry(vault_id, id)`; `finish_unlock` reverses this and checks entry id and version.
 **Tests:** `tests/vault.rs::vault_file_does_not_contain_plaintext`, `create_unlock_persist_and_wrong_password`.
 **Commit:** `73ceae3` (core implementation).
@@ -144,6 +155,7 @@ key-value attributes.
 ### G13 — Entry operations ✅
 Create, read, edit, delete, search, and list entries, gated on vault lock
 state.
+
 **Implementation:** `Vault::{add_entry, get_entry, edit_entry, delete_entry, search_entries, list_entries}` in `src/vault/store.rs`, all gated through `unlocked()`/`unlocked_mut()`; CLI `entry` subcommands in `src/cli/commands.rs`.
 **Tests:** `tests/vault.rs::create_unlock_persist_and_wrong_password`, `lock_clears_entries`, `save_while_locked_is_rejected_and_preserves_entries`.
 **Commit:** `73ceae3` (core implementation).
@@ -151,6 +163,7 @@ state.
 ### G14 — Versioned vault container format ✅
 Versioned header, key material, profiles, and encrypted payload with algorithm
 identifiers.
+
 **Implementation:** `VaultFile { magic, format_version, vault_id, master, wrapped_vek, profiles, entries }` and `EncryptedEntry` in `src/vault/format.rs`; `MAGIC = b"SECRTD01"` and `VAULT_FORMAT_VERSION = 1`; `Vault::validate` rejects wrong magic or version.
 **Tests:** `tests/vault.rs::tampering_is_detected`, `corrupt_restore_does_not_destroy_vault`.
 **Commit:** `73ceae3` (core implementation).
@@ -158,6 +171,7 @@ identifiers.
 ### G15 — Atomic persistence ✅
 Write a private temp file, fsync, rename, and sync the parent directory so an
 interrupted write leaves the previous vault intact.
+
 **Implementation:** `persistence::write_atomic` writes a private temp file, `sync_all`s it, renames it into place, then syncs the parent directory; `persistence::read` loads bytes. Both are used by `Vault::save`/`write_file`.
 **Tests:** `tests/vault.rs::save_while_locked_is_rejected_and_preserves_entries`.
 **Commit:** `73ceae3` (core implementation).
@@ -165,12 +179,14 @@ interrupted write leaves the previous vault intact.
 ### G16 — Corruption and tamper detection ✅
 Reject tampered ciphertext and corrupt vault data instead of silently accepting
 it.
+
 **Implementation:** AEAD tags reject modified ciphertext; `Vault::validate` checks magic/version; `Vault::decode` bounds bincode allocations by input length; `finish_unlock` checks entry id and format version; failures map to `VaultError::Corrupt`/`UnsupportedVersion`.
 **Tests:** `tests/vault.rs::tampering_is_detected`, `corrupt_restore_does_not_destroy_vault`.
 **Commit:** `73ceae3` (core implementation).
 
 ### G17 — Encrypted backup and restore ✅
 Back up and restore the encrypted vault without plaintext intermediates.
+
 **Implementation:** `Vault::backup` saves if unlocked, reads the vault, and atomically writes the destination; `Vault::restore` reads, decodes, validates, atomically replaces the vault, and relocks; CLI `vault backup|restore`.
 **Tests:** `tests/vault.rs::backup_and_restore`, `corrupt_restore_does_not_destroy_vault`.
 **Commit:** `73ceae3` (core implementation).
@@ -191,24 +207,28 @@ Support more than one vault in a daemon instance.
 ### G20 — MASTERKEYS to IMK ✅
 Derive the Master KEK from MASTERKEYS with Argon2id and use it to unwrap the
 IMK.
+
 **Implementation:** `MasterWrapper { salt, kdf, wrapped_imk }` with `master::create` and `master::recover` in `src/auth/master.rs`; Argon2id derives the Master KEK, which wraps the IMK using `aad_master_imk`.
 **Tests:** `tests/vault.rs::create_unlock_persist_and_wrong_password`.
 **Commit:** `73ceae3` (core implementation).
 
 ### G21 — IMK to VEK to entries ✅
 The IMK wraps the VEK and the VEK encrypts entries, preserving the hierarchy.
+
 **Implementation:** `Vault::create` generates IMK/VEK, derives `vek_kek = hkdf_sha256(imk, [], b"secretd/vek-kek")`, and wraps the VEK; `finish_unlock` unwraps the VEK; `save` encrypts entries under it (`src/vault/store.rs`).
 **Tests:** `tests/vault.rs::create_unlock_persist_and_wrong_password`, `lock_clears_entries`.
 **Commit:** `73ceae3` (core implementation).
 
 ### G22 — Random IMK and VEK ✅
 Generate IMK and VEK randomly; never derive them directly from passwords.
+
 **Implementation:** `Vault::create` uses `Key::generate()` for both `imk` and `vek`; neither is derived from password material.
 **Tests:** Exercised by `tests/vault.rs::create_unlock_persist_and_wrong_password`; no direct randomness assertion.
 **Commit:** `73ceae3` (core implementation).
 
 ### G23 — Independent password profiles recovering the same IMK ✅
 Every profile wraps the same IMK with its own salt, parameters, nonce, and tag.
+
 **Implementation:** `Profile::create_password_factors` generates a fresh random `profile_kek` and wraps the same IMK; each profile stores its own salt, KDF parameters, wrapped share, and wrapped IMK (`src/auth/profile.rs`). `Vault::unlock_profile` unlocks through one profile independently.
 **Tests:** `tests/vault.rs::profiles_recover_same_imk_independently`, `wrong_profile_password_fails`.
 **Commit:** `73ceae3` (core implementation).
@@ -216,18 +236,21 @@ Every profile wraps the same IMK with its own salt, parameters, nonce, and tag.
 ### G24 — AND within a profile, OR across profiles ✅
 Multiple factors within a profile require all factors; any enabled profile can
 unlock.
+
 **Implementation:** `Profile::create_password_factors` splits `profile_kek` into one share per factor; `Profile::unlock` requires `credentials.len() == factors.len()`, unwraps every share, and combines them (AND). `Vault::unlock_profile` and `Command::Unlock` select one profile (OR).
 **Tests:** `tests/vault.rs::multi_factor_profile_requires_all_passwords`.
 **Commit:** `73ceae3` (core implementation).
 
 ### G25 — Profile lifecycle ✅
 Add, change password, delete, enable, disable, and revoke profiles.
+
 **Implementation:** `Vault::{create_password_profile, create_password_profile_factors, change_profile_password, delete_profile, set_profile_enabled, list_profiles}` in `src/vault/store.rs`; helpers in `src/auth/manager.rs`; CLI `profile add|change-password|delete|enable|disable|list` in `src/cli/commands.rs`.
 **Tests:** `tests/vault.rs::changing_profile_password_keeps_entries_readable`, `disabled_profile_cannot_unlock`, `profiles_recover_same_imk_independently`.
 **Commit:** `73ceae3` (core implementation).
 
 ### G26 — Final recovery mechanism protection ✅
 Refuse to delete the final usable recovery mechanism.
+
 **Implementation:** `Vault::delete_profile` calls `manager::can_remove(&profiles, id, true)` and returns `VaultError::LastRecovery` when removal would leave no usable path; the MASTERKEYS wrapper is always present.
 **Tests:** No dedicated automated test for the refusal path; `tests/vault.rs::profiles_recover_same_imk_independently` deletes a non-final profile.
 **Commit:** `73ceae3` (core implementation).
@@ -235,6 +258,7 @@ Refuse to delete the final usable recovery mechanism.
 ### G27 — Profile persistence inside the vault ✅
 Persist profiles in the encrypted vault container; never store plaintext
 passwords.
+
 **Implementation:** `VaultFile.profiles: Vec<Profile>` in `src/vault/format.rs`; `Profile` stores `id`, `name`, `description`, `enabled`, `factors`, `wrapped_imk`, and `format_version` — only salts, KDF parameters, wrapped shares, and wrapped keys, never plaintext passwords (`src/auth/profile.rs`).
 **Tests:** `tests/vault.rs::vault_file_does_not_contain_plaintext`.
 **Commit:** `73ceae3` (core implementation).
@@ -253,18 +277,21 @@ implemented until it is tested.
 ### G29 — Daemon and vault state machine ✅
 Model daemon lifecycle and vault states (`NotLoaded`/`Locked`/`Unlocked`, etc.)
 and gate operations on them.
+
 **Implementation:** `VaultState { Locked, Unlocked }` in `src/daemon/state.rs`; `DaemonState::vault_state`; `daemon/server.rs::handle_command` dispatches commands against the vault, which returns `VaultError::Locked` for secret operations.
 **Tests:** `tests/daemon.rs::daemon_end_to_end`, `tests/vault.rs::lock_clears_entries`.
 **Commit:** `73ceae3` (core implementation).
 
 ### G30 — Inactivity auto-lock and session TTL ✅
 Lock automatically after a configurable inactivity period.
+
 **Implementation:** `Session { session_ttl, last_activity, ... }` with `touch`/`is_expired` in `src/daemon/session.rs`; `run_server` spawns a 1-second monitor that calls `vault.lock()` on expiry; `server start --session-ttl` (default 900s, 0 disables).
 **Tests:** No dedicated time-based test; `tests/daemon.rs::daemon_end_to_end` exercises the server loop.
 **Commit:** `73ceae3` (core implementation).
 
 ### G31 — Authentication retry limiting ✅
 Bound failed authentication attempts.
+
 **Implementation:** `Session::{can_attempt, record_failure, record_success}` in `src/daemon/session.rs` with `max_failed_attempts = 5` and a 30-second lockout; `Command::Unlock` returns `ProtocolError::TooManyAttempts` while locked out.
 **Tests:** No dedicated automated test; logic is exercised through the unlock flow in `tests/daemon.rs::daemon_end_to_end`.
 **Commit:** `73ceae3` (core implementation).
@@ -272,12 +299,14 @@ Bound failed authentication attempts.
 ### G32 — Lock zeroizes keys and retains profiles ✅
 Zeroize IMK/VEK and clear decrypted entries on lock while keeping profiles
 available for re-unlock.
+
 **Implementation:** `Vault::lock` sets `unlocked = None`, dropping `Unlocked { imk, vek, entries }`; `Key` is `ZeroizeOnDrop` and `Entry` zeroizes its secret fields on drop; `file.profiles` is retained for re-unlock (`src/vault/store.rs`).
 **Tests:** `tests/vault.rs::lock_clears_entries`.
 **Commit:** `73ceae3` (core implementation).
 
 ### G33 — OS process hardening ✅
 Disable core dumps and make the process non-dumpable on Linux.
+
 **Implementation:** `daemon::harden_process` (`src/daemon/mod.rs`) sets `RLIMIT_CORE` to 0 and `PR_SET_DUMPABLE` to 0 on Linux; it is called at the start of `run_server`.
 **Tests:** OS-level behavior; no automated assertion.
 **Commit:** `73ceae3` (core implementation).
@@ -294,6 +323,7 @@ is unavailable.
 ### G35 — Versioned protocol with structured errors ✅
 `Request { version, request_id, command }` and
 `Response { version, request_id, result }` with structured errors.
+
 **Implementation:** `Request { version, request_id, command }`, `Response { version, request_id, result }`, `Command`, `ResponseData`, `ProtocolError`, and `MAX_FRAME` in `src/ipc/protocol.rs`; `daemon/server.rs::dispatch` rejects mismatched versions with `ProtocolError::UnsupportedVersion`.
 **Tests:** `tests/ipc.rs::protocol_round_trip`.
 **Commit:** `73ceae3` (core implementation).
@@ -301,12 +331,14 @@ is unavailable.
 ### G36 — Length-prefixed framing with size limits ✅
 `u32` big-endian length prefix, 16 MiB maximum, `read_exact`/`write_all`, and
 rejection of oversized or truncated frames.
+
 **Implementation:** `write_frame`/`read_frame` in `src/ipc/mod.rs` use a `u32` big-endian length prefix, reject payloads over `MAX_FRAME` (16 MiB), and use `read_exact`/`write_all`; bincode decoding in `handle_connection` is bounded by the frame limit.
 **Tests:** `tests/ipc.rs::framing_round_trip`, `oversized_frame_rejected`, `truncated_frame_rejected`.
 **Commit:** `73ceae3` (core implementation).
 
 ### G37 — Socket permissions and peer verification ✅
 Create the runtime directory `0700` and socket `0600`, and verify peer UID.
+
 **Implementation:** `prepare_socket_path` creates the parent `0700`, checks ownership, and removes a stale socket only after confirming nothing is listening; `bind` sets the socket `0600`; `verify_peer` compares `peer_cred().uid()` with the daemon euid; `cleanup` removes only a socket (`src/ipc/server.rs`).
 **Tests:** Exercised by `tests/daemon.rs::daemon_end_to_end` over a real socket; no dedicated permission assertion.
 **Commit:** `73ceae3` (core implementation).
@@ -314,6 +346,7 @@ Create the runtime directory `0700` and socket `0600`, and verify peer UID.
 ### G38 — Connection limits 🟡
 Connections are handled and errors contained, but there is no explicit
 concurrency/connection cap.
+
 **Implementation:** `run_server` accepts each connection and spawns a task; errors are contained per connection. No semaphore or maximum-connection cap exists.
 **Tests:** `tests/daemon.rs::concurrent_clients_do_not_corrupt_store`.
 **Commit:** `73ceae3` (core implementation).
@@ -330,6 +363,7 @@ unlocked vault.
 `vault load|save|backup|restore`,
 `entry add|get|edit|delete|search|list`,
 `profile add|change-password|delete|enable|disable|list`.
+
 **Implementation:** `Cli`/`Commands` and `run` in `src/cli/commands.rs` implement `init`, `server start|stop|status`, `unlock`, `lock`, `status`, `vault load|save|backup|restore`, `entry add|get|edit|delete|search|list`, and `profile add|change-password|delete|enable|disable|list`; `resolve_socket`/`resolve_vault` handle defaults.
 **Tests:** Covered indirectly by `tests/daemon.rs::daemon_end_to_end`; no dedicated CLI test.
 **Commit:** `73ceae3` (core implementation).
@@ -337,6 +371,7 @@ unlocked vault.
 ### G41 — Safe secret handling in the CLI ✅
 No passwords on command lines; no-echo TTY prompts; `entry get` prints only the
 secret to stdout and diagnostics to stderr; `--socket` honored by all commands.
+
 **Implementation:** `prompt_secret` uses `rpassword` and returns `Zeroizing<String>`; passwords travel only inside IPC `Command` values, never as CLI arguments; `cmd_entry` `get` prints only the secret to stdout while status goes to stderr; `resolve_socket` honors `--socket`.
 **Tests:** No automated output/argument test; behavior verified manually.
 **Commit:** `73ceae3` (core implementation).
@@ -348,6 +383,7 @@ secret to stdout and diagnostics to stderr; `--socket` honored by all commands.
 ### G42 — Cryptographic tests ✅
 AEAD round trip and tamper rejection, wrap/unwrap with wrong KEK, secret
 sharing, KDF determinism/salt sensitivity, nonce uniqueness.
+
 **Implementation:** `tests/crypto.rs` covers AEAD round trip and tamper (`aead_round_trip_and_tamper`), wrap/unwrap with the wrong KEK (`key_wrap_round_trip_and_wrong_kek`), secret sharing (`secret_sharing_requires_all_shares`), KDF determinism and salt sensitivity (`kdf_is_deterministic_and_salt_sensitive`), and nonce uniqueness (`nonces_are_unique_per_encryption`).
 **Tests:** The file `tests/crypto.rs` is the acceptance suite for this goal.
 **Commit:** `73ceae3` (core implementation).
@@ -356,6 +392,7 @@ sharing, KDF determinism/salt sensitivity, nonce uniqueness.
 Init/unlock/persist, wrong password, no plaintext at rest, independent profiles,
 AND/OR semantics, lock clearing, backup/restore, tamper detection, profile
 password change without re-encryption.
+
 **Implementation:** `tests/vault.rs` covers init/unlock/persist (`create_unlock_persist_and_wrong_password`), no plaintext at rest (`vault_file_does_not_contain_plaintext`), independent profiles (`profiles_recover_same_imk_independently`), wrong profile password (`wrong_profile_password_fails`), lock clearing (`lock_clears_entries`), backup/restore (`backup_and_restore`), tamper detection (`tampering_is_detected`), password change without re-encryption (`changing_profile_password_keeps_entries_readable`), multi-factor AND (`multi_factor_profile_requires_all_passwords`), disabled profile (`disabled_profile_cannot_unlock`), locked save rejection (`save_while_locked_is_rejected_and_preserves_entries`), and corrupt restore safety (`corrupt_restore_does_not_destroy_vault`).
 **Tests:** The file `tests/vault.rs` is the acceptance suite for this goal.
 **Commit:** `73ceae3` (core implementation).
@@ -363,12 +400,14 @@ password change without re-encryption.
 ### G44 — IPC tests ✅
 Framing round trip, oversized and truncated frame rejection, protocol round
 trip.
+
 **Implementation:** `tests/ipc.rs` covers `framing_round_trip`, `oversized_frame_rejected`, `truncated_frame_rejected`, and `protocol_round_trip`.
 **Tests:** The file `tests/ipc.rs` is the acceptance suite for this goal.
 **Commit:** `73ceae3` (core implementation).
 
 ### G45 — Daemon end-to-end and concurrency tests ✅
 Full daemon lifecycle over the socket and concurrent client safety.
+
 **Implementation:** `tests/daemon.rs::daemon_end_to_end` drives the daemon over a real socket; `concurrent_clients_do_not_corrupt_store` verifies concurrent access.
 **Tests:** The file `tests/daemon.rs` is the acceptance suite for this goal.
 **Commit:** `73ceae3` (core implementation).
@@ -378,6 +417,7 @@ Most `DESIGN.md` §15 invariants have explicit tests (same IMK, profile
 isolation, no entry re-encryption, MASTERKEYS recovery, locked vault denial,
 tamper rejection). A single consolidated invariant test matrix is still
 missing.
+
 **Implementation:** Invariants are covered across `tests/vault.rs` (same IMK, profile isolation, no re-encryption, MASTERKEYS recovery, lock denial, tamper rejection) and `tests/crypto.rs`; there is no single named test per `DESIGN.md` §15 invariant.
 **Tests:** `profiles_recover_same_imk_independently`, `changing_profile_password_keeps_entries_readable`, `create_unlock_persist_and_wrong_password`, `lock_clears_entries`, `tampering_is_detected`.
 **Commit:** `73ceae3` (core implementation).

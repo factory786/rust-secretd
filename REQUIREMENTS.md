@@ -3,8 +3,7 @@
 **Document type:** Product and system requirements
 **Project:** secretd
 **Status:** Target requirements. The core design is implemented; see
-[`GOALS.md`](GOALS.md) for the achieved/remaining goal status and
-[`MIGRATION.md`](MIGRATION.md) for the phase plan.
+[`GOALS.md`](GOALS.md) for the achieved/remaining goal status.
 
 This document defines *what* `secretd` must do. [`DESIGN.md`](DESIGN.md)
 defines *how* the architecture satisfies these requirements. Do not treat the

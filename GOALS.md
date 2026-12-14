@@ -143,7 +143,7 @@ Back up and restore the encrypted vault without plaintext intermediates.
 ### G18 — Encrypted on-disk search index ⬜
 Search currently runs over decrypted in-memory entries while unlocked. There is
 no encrypted search index at rest.
-**References:** `README.md` known limitations, `MIGRATION.md` Phase 9.
+**References:** `README.md` known limitations, `DESIGN.md` §6.4.
 
 ### G19 — Multiple independent vaults ⬜
 Support more than one vault in a daemon instance.
@@ -197,8 +197,7 @@ Fingerprint, Bluetooth, hardware, FIDO2, and TPM providers behind the
 `AuthProvider` trait. Only the password provider is implemented.
 **Remaining:** implement and test each provider; do not report a provider as
 implemented until it is tested.
-**References:** `src/auth/providers/mod.rs`, `MIGRATION.md` Phase 8,
-`DESIGN.md` §4.6–§4.8.
+**References:** `src/auth/providers/mod.rs`, `DESIGN.md` §4.6–§4.8.
 
 ---
 
@@ -230,7 +229,7 @@ Disable core dumps and make the process non-dumpable on Linux.
 ### G34 — Memory locking ⬜
 Apply `mlock`/`mlock2` to sensitive regions where permitted, and report when it
 is unavailable.
-**References:** `REQUIREMENTS.md` §7, `DESIGN.md` §9.3, `MIGRATION.md` Phase 9.
+**References:** `REQUIREMENTS.md` §7, `DESIGN.md` §9.3.
 
 ---
 
@@ -309,16 +308,16 @@ missing.
 
 ### G47 — Cryptographic test vectors ⬜
 Use published test vectors for the primitives in addition to round-trip tests.
-**References:** `MIGRATION.md` Phase 9.
+**References:** `DESIGN.md` §17.1.
 
 ### G48 — Dependency audit ⬜
 Record a dependency audit (maintenance status, advisories, versions).
-**References:** `AGENTS.md` §5.1, `MIGRATION.md` Phase 9.
+**References:** `AGENTS.md` §5.1, `DESIGN.md` §18.
 
 ### G49 — Formal security review ⬜
 Perform and record a formal security review of the cryptographic design and
 implementation.
-**References:** `AGENTS.md` §8, `MIGRATION.md` Phase 9.
+**References:** `AGENTS.md` §8, `DESIGN.md` §14.
 
 ---
 

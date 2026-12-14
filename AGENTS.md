@@ -1,10 +1,9 @@
 # AGENTS.md
 # secretd — Autonomous Coding Agent Instructions
 
-> **Start here:** implement and extend the new requirements following
-> [`MIGRATION.md`](MIGRATION.md). The core migration (Phases 1–7) is complete
-> and tested; `MIGRATION.md` tracks the remaining work (additional
-> authentication providers, memory locking, security review).
+> **Start here:** read [`GOALS.md`](GOALS.md) to see what is already
+> implemented and what remains, then implement and extend the requirements in
+> [`REQUIREMENTS.md`](REQUIREMENTS.md) following [`DESIGN.md`](DESIGN.md).
 
 ## 1. Project Identity
 
@@ -38,12 +37,8 @@ Before making any changes, read and understand the following project documents:
 5. `GOALS.md` — Canonical goal register and achieved/remaining status. **Read
    this before studying the source tree to learn what is already implemented.**
    All future goals must be recorded here.
-6. `MIGRATION.md` — Migration and implementation sequencing plan. **This is the
-   starting point for extending the new requirements.** The earlier in-memory
-   secret-cache prototype has been replaced; `MIGRATION.md` records what is
-   implemented and what remains.
-7. `IMPLEMENTATION_PLAN.md` — Implementation phases and tasks, when available.
-   Once present, it supersedes `MIGRATION.md` for task sequencing.
+6. `IMPLEMENTATION_PLAN.md` — Implementation phases and tasks, when available.
+   Once present, it supersedes `GOALS.md` for task sequencing.
 
 If additional module-specific instructions exist in nested `AGENTS.md` files, follow those instructions for the relevant directories.
 
@@ -53,8 +48,7 @@ Use the following authority order:
 
 1. `REQUIREMENTS.md` and explicitly approved project requirements.
 2. `DESIGN.md` — Architectural decisions.
-3. `IMPLEMENTATION_PLAN.md` — Approved implementation sequence (or
-   `MIGRATION.md` until it exists).
+3. `IMPLEMENTATION_PLAN.md` — Approved implementation sequence.
 4. `GOALS.md` — Current goal status and future goal register.
 5. `README.md` — Project description and usage.
 6. Source code — Current implementation.

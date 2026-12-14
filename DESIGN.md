@@ -10,10 +10,10 @@
 
 ---
 
-> **Migration note:** This design supersedes the earlier ephemeral
+> **Implementation note:** This design supersedes the earlier ephemeral
 > secret-cache design. The core architecture is implemented; see the
-> implementation-status note below and [`MIGRATION.md`](MIGRATION.md) for
-> remaining work and phase gates.
+> implementation-status note below and [`GOALS.md`](GOALS.md) for remaining
+> work.
 
 > **Implementation status:** The initial implementation follows this design for
 > the core subsystems. Concrete choices: bincode 1.3 with `u32` big-endian

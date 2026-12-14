@@ -220,7 +220,7 @@ system id as the initial identifier).
 `lookup_and_mutation_by_identifier`, `search_by_identifier_attribute_and_text`,
 `identifier_persists_across_reload`, `legacy_v1_entries_are_migrated_to_identifiers`,
 and daemon identifier lookup in `tests/daemon.rs::daemon_end_to_end`.
-**Commit:** _pending_.
+**Commit:** `b62c774` (feature branch `feature/G51-entry-identifier-keyvalue-search`).
 **References:** `REQUIREMENTS.md` §3, `DESIGN.md` §6.1, §6.2, §6.4.
 
 ---

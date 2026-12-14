@@ -26,7 +26,10 @@ pub struct FactorProtection {
 /// IMK; changing or removing one profile never affects another.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Profile {
+    /// Internal, system-generated id bound into the profile's associated data.
     pub id: String,
+    /// User-supplied identifier, unique within the vault.
+    pub identifier: String,
     pub name: String,
     pub description: String,
     pub enabled: bool,
@@ -38,6 +41,7 @@ pub struct Profile {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ProfileSummary {
     pub id: String,
+    pub identifier: String,
     pub name: String,
     pub description: String,
     pub enabled: bool,
@@ -49,6 +53,7 @@ impl Profile {
     /// random profile KEK.
     pub fn create_password(
         id: String,
+        identifier: String,
         name: String,
         description: String,
         vault_id: &[u8],
@@ -57,6 +62,7 @@ impl Profile {
     ) -> Result<Self, AuthError> {
         Self::create_password_factors(
             id,
+            identifier,
             name,
             description,
             vault_id,
@@ -69,6 +75,7 @@ impl Profile {
     /// required (AND) to reconstruct the profile KEK.
     pub fn create_password_factors(
         id: String,
+        identifier: String,
         name: String,
         description: String,
         vault_id: &[u8],
@@ -103,6 +110,7 @@ impl Profile {
 
         Ok(Self {
             id,
+            identifier,
             name,
             description,
             enabled: true,
@@ -199,6 +207,7 @@ impl Profile {
     pub fn summary(&self) -> ProfileSummary {
         ProfileSummary {
             id: self.id.clone(),
+            identifier: self.identifier.clone(),
             name: self.name.clone(),
             description: self.description.clone(),
             enabled: self.enabled,

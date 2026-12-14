@@ -26,7 +26,8 @@ The central design idea is:
   → Vault Encryption Key (VEK) → encrypted entries.
 - **Independent authentication profiles** — every enabled profile can recover
   the same IMK using OR logic; multiple factors within one profile use AND
-  logic.
+  logic. Profiles also carry a user-supplied unique identifier for exact
+  lookup during unlock and management.
 - **Master-key recovery** — MASTERKEYS remain an independent recovery path.
 - **Session lifecycle** — explicit lock/unlock, inactivity auto-lock, session
   TTL, and authentication retry limiting.
@@ -115,16 +116,18 @@ secretd entry get --identifier work-mail          # prints only the secret to st
 secretd entry list
 secretd entry search --identifier work-mail
 secretd entry search --key env --value production
-secretd profile add --name laptop --factors 1
+secretd profile add --identifier laptop --name laptop --factors 1
+secretd profile list
 secretd lock
-secretd unlock --profile <PROFILE_ID>
+secretd unlock --profile-identifier laptop
 secretd server stop
 ```
 
-Every entry requires a unique `--identifier`. Retrieval, edit and deletion can
-locate an entry either by its system id (printed by `entry add`/`entry list`) or
-by `--identifier`. Search accepts a free-text query plus optional `--identifier`,
-`--key` and `--value` filters.
+Every entry and profile requires a unique `--identifier`. Retrieval, edit and
+deletion can locate an entry either by its system id (printed by `entry
+add`/`entry list`) or by `--identifier`. Search accepts a free-text query plus
+optional `--identifier`, `--key` and `--value` filters. Profiles can likewise be
+managed and unlocked by `--identifier` or by their system id.
 
 Passwords are read from a terminal without echo and are never accepted as
 command-line arguments. `entry get` writes only the requested value to stdout;

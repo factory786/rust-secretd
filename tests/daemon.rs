@@ -113,6 +113,85 @@ async fn daemon_end_to_end() {
         _ => panic!("expected entries"),
     }
 
+    // Profile identifier commands.
+    let profile_id = match send(
+        &socket_path,
+        Command::ProfileAdd {
+            identifier: "laptop".into(),
+            name: "laptop".into(),
+            description: String::new(),
+            passwords: vec!["profile-pw".into()],
+        },
+    )
+    .await
+    .unwrap()
+    {
+        ResponseData::ProfileId(id) => id,
+        _ => panic!("expected profile id"),
+    };
+
+    match send(&socket_path, Command::ProfileList).await.unwrap() {
+        ResponseData::Profiles(list) => {
+            assert_eq!(list.len(), 1);
+            assert_eq!(list[0].id, profile_id);
+            assert_eq!(list[0].identifier, "laptop");
+        }
+        _ => panic!("expected profiles"),
+    }
+
+    send(
+        &socket_path,
+        Command::ProfileChangePasswordByIdentifier {
+            identifier: "laptop".into(),
+            old_password: "profile-pw".into(),
+            new_password: "profile-pw2".into(),
+        },
+    )
+    .await
+    .unwrap();
+    send(
+        &socket_path,
+        Command::ProfileDisableByIdentifier {
+            identifier: "laptop".into(),
+        },
+    )
+    .await
+    .unwrap();
+    send(
+        &socket_path,
+        Command::ProfileEnableByIdentifier {
+            identifier: "laptop".into(),
+        },
+    )
+    .await
+    .unwrap();
+
+    // Lock, then unlock through the profile and its updated password.
+    send(&socket_path, Command::Lock).await.unwrap();
+    send(
+        &socket_path,
+        Command::Unlock(UnlockMethod::Profile {
+            id: profile_id,
+            credentials: vec!["profile-pw2".into()],
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Remove the profile by identifier; MASTERKEYS remains a recovery path.
+    send(
+        &socket_path,
+        Command::ProfileDeleteByIdentifier {
+            identifier: "laptop".into(),
+        },
+    )
+    .await
+    .unwrap();
+    match send(&socket_path, Command::ProfileList).await.unwrap() {
+        ResponseData::Profiles(list) => assert!(list.is_empty()),
+        _ => panic!("expected profiles"),
+    }
+
     // Lock, then retrieval must fail.
     send(&socket_path, Command::Lock).await.unwrap();
     assert!(send(&socket_path, Command::EntryGet { id }).await.is_err());

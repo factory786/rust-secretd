@@ -92,6 +92,9 @@ pub struct UnlockArgs {
     /// Unlock using a session profile instead of MASTERKEYS.
     #[arg(long)]
     pub profile: Option<String>,
+    /// Unlock using a session profile located by its user-supplied identifier.
+    #[arg(long = "profile-identifier")]
+    pub profile_identifier: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -209,21 +212,9 @@ pub struct EntrySearchArgs {
 pub enum ProfileCmd {
     Add(ProfileAddArgs),
     ChangePassword(ProfileChangePasswordArgs),
-    Delete {
-        #[arg(long)]
-        socket: Option<PathBuf>,
-        id: String,
-    },
-    Enable {
-        #[arg(long)]
-        socket: Option<PathBuf>,
-        id: String,
-    },
-    Disable {
-        #[arg(long)]
-        socket: Option<PathBuf>,
-        id: String,
-    },
+    Delete(ProfileRefArgs),
+    Enable(ProfileRefArgs),
+    Disable(ProfileRefArgs),
     List(SocketArgs),
 }
 
@@ -231,6 +222,9 @@ pub enum ProfileCmd {
 pub struct ProfileAddArgs {
     #[arg(long)]
     pub socket: Option<PathBuf>,
+    /// User-supplied identifier, unique within the vault.
+    #[arg(long)]
+    pub identifier: String,
     #[arg(long)]
     pub name: String,
     #[arg(long, default_value = "")]
@@ -241,10 +235,25 @@ pub struct ProfileAddArgs {
 }
 
 #[derive(Args)]
+pub struct ProfileRefArgs {
+    #[arg(long)]
+    pub socket: Option<PathBuf>,
+    /// System-generated profile id.
+    pub id: Option<String>,
+    /// Locate the profile by its user-supplied identifier.
+    #[arg(long)]
+    pub identifier: Option<String>,
+}
+
+#[derive(Args)]
 pub struct ProfileChangePasswordArgs {
     #[arg(long)]
     pub socket: Option<PathBuf>,
-    pub id: String,
+    /// System-generated profile id.
+    pub id: Option<String>,
+    /// Locate the profile by its user-supplied identifier.
+    #[arg(long)]
+    pub identifier: Option<String>,
 }
 
 pub async fn run(cli: Cli) -> Result<(), String> {
@@ -375,18 +384,44 @@ async fn cmd_status(args: SocketArgs) -> Result<(), String> {
     }
 }
 
+async fn resolve_profile(
+    socket: &Path,
+    id: Option<String>,
+    identifier: Option<String>,
+) -> Result<(String, usize), String> {
+    if id.is_some() && identifier.is_some() {
+        return Err("provide either --profile or --profile-identifier, not both".into());
+    }
+    let profiles = match send(socket, Command::ProfileList).await? {
+        ResponseData::Profiles(profiles) => profiles,
+        _ => return Err("unexpected response from daemon".into()),
+    };
+    match (id, identifier) {
+        (Some(id), None) => profiles
+            .iter()
+            .find(|profile| profile.id == id)
+            .map(|profile| (profile.id.clone(), profile.factors))
+            .ok_or_else(|| format!("profile '{id}' not found")),
+        (None, Some(identifier)) => profiles
+            .iter()
+            .find(|profile| profile.identifier == identifier)
+            .map(|profile| (profile.id.clone(), profile.factors))
+            .ok_or_else(|| format!("profile '{identifier}' not found")),
+        _ => Err("no profile selected".into()),
+    }
+}
+
 async fn cmd_unlock(args: UnlockArgs) -> Result<(), String> {
     let socket = resolve_socket(args.socket);
-    let command = match args.profile {
-        Some(id) => {
-            let factors = match send(&socket, Command::ProfileList).await? {
-                ResponseData::Profiles(profiles) => profiles
-                    .iter()
-                    .find(|profile| profile.id == id)
-                    .map(|profile| profile.factors)
-                    .unwrap_or(1),
-                _ => 1,
-            };
+    let command = match (args.profile, args.profile_identifier) {
+        (None, None) => {
+            let password = prompt_secret("MASTERKEY: ")?;
+            Command::Unlock(UnlockMethod::Master {
+                password: password.to_string(),
+            })
+        }
+        (profile, profile_identifier) => {
+            let (id, factors) = resolve_profile(&socket, profile, profile_identifier).await?;
             let mut credentials = Vec::with_capacity(factors);
             for index in 0..factors {
                 let prompt = if factors == 1 {
@@ -397,12 +432,6 @@ async fn cmd_unlock(args: UnlockArgs) -> Result<(), String> {
                 credentials.push(prompt_secret(&prompt)?.to_string());
             }
             Command::Unlock(UnlockMethod::Profile { id, credentials })
-        }
-        None => {
-            let password = prompt_secret("MASTERKEY: ")?;
-            Command::Unlock(UnlockMethod::Master {
-                password: password.to_string(),
-            })
         }
     };
     match send(&socket, command).await? {
@@ -439,17 +468,23 @@ async fn cmd_vault(command: VaultCmd) -> Result<(), String> {
     }
 }
 
-enum EntryLocator {
+enum ResourceLocator {
     Id(String),
     Identifier(String),
 }
 
-fn entry_locator(id: Option<String>, identifier: Option<String>) -> Result<EntryLocator, String> {
+fn resource_locator(
+    kind: &str,
+    id: Option<String>,
+    identifier: Option<String>,
+) -> Result<ResourceLocator, String> {
     match (id, identifier) {
-        (Some(_), Some(_)) => Err("provide either an entry id or --identifier, not both".into()),
-        (Some(id), None) => Ok(EntryLocator::Id(id)),
-        (None, Some(identifier)) => Ok(EntryLocator::Identifier(identifier)),
-        (None, None) => Err("provide an entry id or --identifier".into()),
+        (Some(_), Some(_)) => Err(format!(
+            "provide either {kind} id or --identifier, not both"
+        )),
+        (Some(id), None) => Ok(ResourceLocator::Id(id)),
+        (None, Some(identifier)) => Ok(ResourceLocator::Identifier(identifier)),
+        (None, None) => Err(format!("provide {kind} id or --identifier")),
     }
 }
 
@@ -477,10 +512,10 @@ async fn cmd_entry(command: EntryCmd) -> Result<(), String> {
         }
         EntryCmd::Get(args) => {
             let socket = resolve_socket(args.socket);
-            let locator = entry_locator(args.id, args.identifier)?;
+            let locator = resource_locator("an entry", args.id, args.identifier)?;
             let command = match locator {
-                EntryLocator::Id(id) => Command::EntryGet { id },
-                EntryLocator::Identifier(identifier) => {
+                ResourceLocator::Id(id) => Command::EntryGet { id },
+                ResourceLocator::Identifier(identifier) => {
                     Command::EntryGetByIdentifier { identifier }
                 }
             };
@@ -507,13 +542,13 @@ async fn cmd_entry(command: EntryCmd) -> Result<(), String> {
         }
         EntryCmd::Edit(args) => {
             let socket = resolve_socket(args.socket);
-            let locator = entry_locator(args.id, args.identifier)?;
+            let locator = resource_locator("an entry", args.id, args.identifier)?;
             let password = prompt_secret("New entry password: ")?;
             let identifier = match args.new_identifier {
                 Some(value) => value,
                 None => match &locator {
-                    EntryLocator::Identifier(value) => value.clone(),
-                    EntryLocator::Id(id) => {
+                    ResourceLocator::Identifier(value) => value.clone(),
+                    ResourceLocator::Id(id) => {
                         match send(&socket, Command::EntryGet { id: id.clone() }).await? {
                             ResponseData::Entry(mut view) => std::mem::take(&mut view.identifier),
                             _ => return Err("unexpected response from daemon".into()),
@@ -531,8 +566,8 @@ async fn cmd_entry(command: EntryCmd) -> Result<(), String> {
                 attributes: parse_attributes(&args.attributes)?,
             };
             let command = match locator {
-                EntryLocator::Id(id) => Command::EntryEdit { id, input },
-                EntryLocator::Identifier(identifier) => {
+                ResourceLocator::Id(id) => Command::EntryEdit { id, input },
+                ResourceLocator::Identifier(identifier) => {
                     Command::EntryEditByIdentifier { identifier, input }
                 }
             };
@@ -545,10 +580,10 @@ async fn cmd_entry(command: EntryCmd) -> Result<(), String> {
             .await
         }
         EntryCmd::Delete(args) => {
-            let locator = entry_locator(args.id, args.identifier)?;
+            let locator = resource_locator("an entry", args.id, args.identifier)?;
             let command = match locator {
-                EntryLocator::Id(id) => Command::EntryDelete { id },
-                EntryLocator::Identifier(identifier) => {
+                ResourceLocator::Id(id) => Command::EntryDelete { id },
+                ResourceLocator::Identifier(identifier) => {
                     Command::EntryDeleteByIdentifier { identifier }
                 }
             };
@@ -623,6 +658,7 @@ async fn cmd_profile(command: ProfileCmd) -> Result<(), String> {
             match send(
                 &socket,
                 Command::ProfileAdd {
+                    identifier: args.identifier,
                     name: args.name,
                     description: args.description,
                     passwords,
@@ -639,6 +675,7 @@ async fn cmd_profile(command: ProfileCmd) -> Result<(), String> {
         }
         ProfileCmd::ChangePassword(args) => {
             let socket = resolve_socket(args.socket);
+            let locator = resource_locator("a profile", args.id, args.identifier)?;
             let old = prompt_secret("Current profile password: ")?;
             let new = prompt_secret("New profile password: ")?;
             let confirm = prompt_secret("Confirm new profile password: ")?;
@@ -648,26 +685,75 @@ async fn cmd_profile(command: ProfileCmd) -> Result<(), String> {
             if new.is_empty() {
                 return Err("profile password must not be empty".into());
             }
+            let command = match locator {
+                ResourceLocator::Id(id) => Command::ProfileChangePassword {
+                    id,
+                    old_password: old.to_string(),
+                    new_password: new.to_string(),
+                },
+                ResourceLocator::Identifier(identifier) => {
+                    Command::ProfileChangePasswordByIdentifier {
+                        identifier,
+                        old_password: old.to_string(),
+                        new_password: new.to_string(),
+                    }
+                }
+            };
             cmd_simple(
                 SocketArgs {
                     socket: Some(socket),
                 },
-                Command::ProfileChangePassword {
-                    id: args.id,
-                    old_password: old.to_string(),
-                    new_password: new.to_string(),
-                },
+                command,
             )
             .await
         }
-        ProfileCmd::Delete { socket, id } => {
-            cmd_simple(SocketArgs { socket }, Command::ProfileDelete { id }).await
+        ProfileCmd::Delete(args) => {
+            let locator = resource_locator("a profile", args.id, args.identifier)?;
+            let command = match locator {
+                ResourceLocator::Id(id) => Command::ProfileDelete { id },
+                ResourceLocator::Identifier(identifier) => {
+                    Command::ProfileDeleteByIdentifier { identifier }
+                }
+            };
+            cmd_simple(
+                SocketArgs {
+                    socket: args.socket,
+                },
+                command,
+            )
+            .await
         }
-        ProfileCmd::Enable { socket, id } => {
-            cmd_simple(SocketArgs { socket }, Command::ProfileEnable { id }).await
+        ProfileCmd::Enable(args) => {
+            let locator = resource_locator("a profile", args.id, args.identifier)?;
+            let command = match locator {
+                ResourceLocator::Id(id) => Command::ProfileEnable { id },
+                ResourceLocator::Identifier(identifier) => {
+                    Command::ProfileEnableByIdentifier { identifier }
+                }
+            };
+            cmd_simple(
+                SocketArgs {
+                    socket: args.socket,
+                },
+                command,
+            )
+            .await
         }
-        ProfileCmd::Disable { socket, id } => {
-            cmd_simple(SocketArgs { socket }, Command::ProfileDisable { id }).await
+        ProfileCmd::Disable(args) => {
+            let locator = resource_locator("a profile", args.id, args.identifier)?;
+            let command = match locator {
+                ResourceLocator::Id(id) => Command::ProfileDisable { id },
+                ResourceLocator::Identifier(identifier) => {
+                    Command::ProfileDisableByIdentifier { identifier }
+                }
+            };
+            cmd_simple(
+                SocketArgs {
+                    socket: args.socket,
+                },
+                command,
+            )
+            .await
         }
         ProfileCmd::List(args) => {
             let socket = resolve_socket(args.socket);
@@ -721,8 +807,9 @@ fn print_entries(entries: &[EntrySummary]) {
 fn print_profiles(profiles: &[ProfileSummary]) {
     for profile in profiles {
         println!(
-            "{}\t{}\t{}\tfactor(s)={}",
+            "{}\t{}\t{}\t{}\tfactor(s)={}",
             profile.id,
+            profile.identifier,
             if profile.enabled {
                 "enabled"
             } else {

@@ -46,7 +46,7 @@ manually.
 | Foundation and architecture | 3 | 0 | 0 |
 | Cryptography and key hierarchy | 7 | 0 | 1 |
 | Vault and persistence | 7 | 0 | 2 |
-| Authentication and profiles | 8 | 0 | 1 |
+| Authentication and profiles | 9 | 0 | 1 |
 | Daemon and session | 5 | 0 | 1 |
 | IPC and CLI | 5 | 1 | 1 |
 | Testing and security validation | 4 | 1 | 3 |
@@ -282,9 +282,36 @@ Refuse to delete the final usable recovery mechanism.
 Persist profiles in the encrypted vault container; never store plaintext
 passwords.
 
-**Implementation:** `VaultFile.profiles: Vec<Profile>` in `src/vault/format.rs`; `Profile` stores `id`, `name`, `description`, `enabled`, `factors`, `wrapped_imk`, and `format_version` — only salts, KDF parameters, wrapped shares, and wrapped keys, never plaintext passwords (`src/auth/profile.rs`).
+**Implementation:** `VaultFile.profiles: Vec<Profile>` in `src/vault/format.rs`; `Profile` stores `id`, `identifier`, `name`, `description`, `enabled`, `factors`, `wrapped_imk`, and `format_version` — only salts, KDF parameters, wrapped shares, and wrapped keys, never plaintext passwords (`src/auth/profile.rs`).
 **Tests:** `tests/vault.rs::vault_file_does_not_contain_plaintext`.
-**Commit:** `73ceae3` (core implementation).
+**Commit:** `73ceae3` (core implementation; `identifier` added by G52).
+
+### G52 — User-supplied profile identifiers ✅
+Profiles carry a user-supplied identifier that is unique within the vault and
+can be used to locate a profile exactly for unlock, password change, enable,
+disable, and delete.
+
+**Implementation:** `Profile` and `ProfileSummary` in `src/auth/profile.rs` carry
+`identifier`; `manager::find_by_identifier` in `src/auth/manager.rs`;
+`Vault::{create_password_profile, create_password_profile_factors,
+change_profile_password_by_identifier, delete_profile_by_identifier,
+set_profile_enabled_by_identifier}` in `src/vault/store.rs` validate identifiers
+and enforce uniqueness; `Command::{ProfileChangePasswordByIdentifier,
+ProfileDeleteByIdentifier, ProfileEnableByIdentifier,
+ProfileDisableByIdentifier}` in `src/ipc/protocol.rs`; daemon dispatch in
+`src/daemon/server.rs`; CLI `profile add|change-password|delete|enable|disable`
+identifier flags and `unlock --profile-identifier` in `src/cli/commands.rs`.
+The container format is bumped to version 3; version 1 and 2 profiles are
+decoded with their original layout and migrated at load time, using the system
+profile id as the initial identifier. The internal profile id remains the
+associated-data binding, so identifiers can change without rewrapping keys.
+**Tests:** `tests/vault.rs::profile_identifiers_must_be_unique_and_non_empty`,
+`profile_lookup_and_mutation_by_identifier`,
+`profile_identifier_persists_across_reload`,
+`legacy_v2_profiles_are_migrated_to_identifiers`, and daemon profile identifier
+commands in `tests/daemon.rs::daemon_end_to_end`.
+**Commit:** _pending_.
+**References:** `REQUIREMENTS.md` §6, `DESIGN.md` §5.1, §5.2, §6.1.
 
 ### G28 — Additional authentication providers ⬜
 Fingerprint, Bluetooth, hardware, FIDO2, and TPM providers behind the

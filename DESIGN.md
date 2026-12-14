@@ -465,7 +465,8 @@ A profile should contain:
 ```text
 AuthenticationProfile
     |
-    +-- Profile ID
+    +-- Profile ID (system-generated, internal)
+    +-- Profile Identifier (user-supplied, unique)
     +-- Name
     +-- Description
     +-- Enabled
@@ -480,6 +481,11 @@ AuthenticationProfile
     +-- Format Version
 ```
 
+The `Profile ID` is internal and is bound into the profile's associated data.
+The `Profile Identifier` is a user-supplied label that is unique within the
+vault and is the primary human-facing way to locate a profile exactly. Changing
+the identifier does not change the internal id or any wrapped key material.
+
 Actual stored fields shall depend on the authentication provider.
 
 No plaintext passwords or raw biometric data shall be stored.
@@ -490,6 +496,7 @@ Supported operations:
 
 - Create profile.
 - Load profile.
+- Locate profile by system id or user-supplied identifier.
 - Edit profile.
 - Enable profile.
 - Disable profile.
@@ -499,6 +506,9 @@ Supported operations:
 - Add authentication factor.
 - Remove authentication factor.
 - Revoke profile.
+
+Create shall validate that the user-supplied identifier is non-empty, free of
+control characters, and unique within the vault.
 
 ## 5.3 Profile Independence
 
@@ -586,12 +596,14 @@ HashMap<String, SecretValue>
 The exact serialization format must support versioning and validation.
 
 Adding the user-supplied identifier changed the serialized entry layout. The
-container format version is therefore bumped from 1 to 2. Vaults written with
-format version 1 are still readable: legacy entries are decoded with their
-original layout and migrated in memory, using the system-generated entry id as
-the initial identifier. The migrated container is rewritten as version 2 on the
-next save. Profile records are unchanged and remain readable across the version
-boundary.
+container format version was bumped to 2 for entry identifiers and to 3 for
+profile identifiers. Vaults written with earlier format versions are still
+readable: legacy entries are decoded with their original layout and migrated in
+memory, using the system-generated entry id as the initial identifier, and
+legacy profiles likewise use their system-generated profile id as the initial
+identifier. The migrated container is rewritten as the current version on the
+next save. Entry records are readable across the version boundary; profile
+records from versions 1 and 2 are migrated at load time.
 
 ## 6.2 Entry Operations
 

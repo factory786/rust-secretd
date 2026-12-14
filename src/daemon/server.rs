@@ -304,14 +304,15 @@ fn handle_command(
         }
 
         Command::ProfileAdd {
+            identifier,
             name,
             description,
             passwords,
         } => {
             let mut passwords = passwords;
-            let result = st
-                .vault
-                .create_password_profile_factors(name, description, &passwords);
+            let result =
+                st.vault
+                    .create_password_profile_factors(identifier, name, description, &passwords);
             for password in passwords.iter_mut() {
                 password.zeroize();
             }
@@ -334,9 +335,30 @@ fn handle_command(
             Ok(ResponseData::Ok)
         }
 
+        Command::ProfileChangePasswordByIdentifier {
+            identifier,
+            old_password,
+            new_password,
+        } => {
+            let old_password = Zeroizing::new(old_password);
+            let new_password = Zeroizing::new(new_password);
+            st.vault
+                .change_profile_password_by_identifier(&identifier, &old_password, &new_password)
+                .map_err(|e| map_vault_error(&e))?;
+            st.session.touch();
+            Ok(ResponseData::Ok)
+        }
+
         Command::ProfileDelete { id } => {
             st.vault
                 .delete_profile(&id)
+                .map_err(|e| map_vault_error(&e))?;
+            Ok(ResponseData::Ok)
+        }
+
+        Command::ProfileDeleteByIdentifier { identifier } => {
+            st.vault
+                .delete_profile_by_identifier(&identifier)
                 .map_err(|e| map_vault_error(&e))?;
             Ok(ResponseData::Ok)
         }
@@ -348,9 +370,23 @@ fn handle_command(
             Ok(ResponseData::Ok)
         }
 
+        Command::ProfileEnableByIdentifier { identifier } => {
+            st.vault
+                .set_profile_enabled_by_identifier(&identifier, true)
+                .map_err(|e| map_vault_error(&e))?;
+            Ok(ResponseData::Ok)
+        }
+
         Command::ProfileDisable { id } => {
             st.vault
                 .set_profile_enabled(&id, false)
+                .map_err(|e| map_vault_error(&e))?;
+            Ok(ResponseData::Ok)
+        }
+
+        Command::ProfileDisableByIdentifier { identifier } => {
+            st.vault
+                .set_profile_enabled_by_identifier(&identifier, false)
                 .map_err(|e| map_vault_error(&e))?;
             Ok(ResponseData::Ok)
         }
@@ -390,6 +426,8 @@ fn map_vault_error(error: &VaultError) -> ProtocolError {
         VaultError::EntryNotFound => ProtocolError::EntryNotFound,
         VaultError::IdentifierExists => ProtocolError::IdentifierExists,
         VaultError::InvalidIdentifier => ProtocolError::InvalidIdentifier,
+        VaultError::ProfileIdentifierExists => ProtocolError::ProfileIdentifierExists,
+        VaultError::InvalidProfileIdentifier => ProtocolError::InvalidProfileIdentifier,
         VaultError::ProfileNotFound => ProtocolError::ProfileNotFound,
         VaultError::LastRecovery => ProtocolError::LastRecovery,
         VaultError::Corrupt | VaultError::UnsupportedVersion => ProtocolError::VaultCorrupt,

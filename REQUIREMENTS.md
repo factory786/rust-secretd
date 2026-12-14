@@ -158,12 +158,27 @@ Profiles may be stored in the vault file or a separate encrypted profile file.
 
 Persistent profile records shall contain:
 
-- Profile identifier and description.
+- System-generated internal profile id.
+- User-supplied profile identifier and description.
 - Authentication method types.
 - Authentication method configuration.
 - KDF parameters and salts where applicable.
 - Encrypted IMK or equivalent wrapped key material.
 - Required cryptographic metadata.
+
+Each profile shall carry a user-supplied identifier in addition to the
+system-generated internal profile id. The identifier shall:
+
+1. Be chosen by the user and stored with the profile.
+2. Be unique within the vault.
+3. Be usable to locate a profile exactly for enable, disable, delete,
+   password change, and session unlock.
+4. Be validated like entry identifiers: non-empty, free of control characters,
+   and within the configured length limit.
+
+Changing a profile identifier shall not alter its wrapped key material, its
+internal profile id, or any other profile. Profiles shall remain independently
+recoverable and revocable.
 
 Passwords shall never be persisted in plaintext.
 
@@ -180,6 +195,7 @@ Profile persistence shall support:
 - Add and remove.
 - Modify and replace.
 - Revocation.
+- Exact lookup by user-supplied identifier.
 
 ## 7. Memory and Secret Protection
 

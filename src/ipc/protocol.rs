@@ -34,6 +34,7 @@ pub enum Command {
     },
     EntryList,
     ProfileAdd {
+        identifier: String,
         name: String,
         description: String,
         passwords: Vec<String>,
@@ -51,6 +52,24 @@ pub enum Command {
     },
     ProfileDisable {
         id: String,
+    },
+    /// Change a profile password located by its user-supplied identifier.
+    ProfileChangePasswordByIdentifier {
+        identifier: String,
+        old_password: String,
+        new_password: String,
+    },
+    /// Delete a profile located by its user-supplied identifier.
+    ProfileDeleteByIdentifier {
+        identifier: String,
+    },
+    /// Enable a profile located by its user-supplied identifier.
+    ProfileEnableByIdentifier {
+        identifier: String,
+    },
+    /// Disable a profile located by its user-supplied identifier.
+    ProfileDisableByIdentifier {
+        identifier: String,
     },
     ProfileList,
     VaultSave,
@@ -125,6 +144,8 @@ pub enum ProtocolError {
     EntryNotFound,
     IdentifierExists,
     InvalidIdentifier,
+    ProfileIdentifierExists,
+    InvalidProfileIdentifier,
     ProfileNotFound,
     LastRecovery,
     InvalidRequest(String),
@@ -145,6 +166,10 @@ impl std::fmt::Display for ProtocolError {
             ProtocolError::EntryNotFound => write!(f, "entry not found"),
             ProtocolError::IdentifierExists => write!(f, "entry identifier already exists"),
             ProtocolError::InvalidIdentifier => write!(f, "invalid entry identifier"),
+            ProtocolError::ProfileIdentifierExists => {
+                write!(f, "profile identifier already exists")
+            }
+            ProtocolError::InvalidProfileIdentifier => write!(f, "invalid profile identifier"),
             ProtocolError::ProfileNotFound => write!(f, "profile not found"),
             ProtocolError::LastRecovery => {
                 write!(f, "refusing to remove the final recovery mechanism")

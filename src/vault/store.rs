@@ -5,9 +5,10 @@ use zeroize::Zeroizing;
 
 use crate::auth::{
     self, manager, master,
-    profile::{Profile, ProfileSummary},
+    master::MasterWrapper,
+    profile::{FactorProtection, Profile, ProfileSummary},
 };
-use crate::crypto::{self, encryption, kdf, key_wrapping, Key};
+use crate::crypto::{self, encryption, kdf, key_wrapping, key_wrapping::WrappedKey, Key};
 use crate::vault::entry::{
     new_id, now_unix, Entry, EntryFilter, EntryInput, EntrySummary, EntryView, MAX_IDENTIFIER_LEN,
 };
@@ -29,6 +30,10 @@ pub enum VaultError {
     IdentifierExists,
     #[error("invalid entry identifier")]
     InvalidIdentifier,
+    #[error("profile identifier already exists")]
+    ProfileIdentifierExists,
+    #[error("invalid profile identifier")]
+    InvalidProfileIdentifier,
     #[error("profile not found")]
     ProfileNotFound,
     #[error("cannot remove the final recovery mechanism")]
@@ -87,15 +92,88 @@ impl LegacyEntry {
     }
 }
 
-fn normalize_identifier(raw: &str) -> Result<String, VaultError> {
+/// Profile layout written before container format version 3 (before
+/// user-supplied profile identifiers existed). Used only to migrate legacy
+/// vaults.
+#[derive(serde::Deserialize)]
+struct LegacyProfile {
+    id: String,
+    name: String,
+    description: String,
+    enabled: bool,
+    factors: Vec<FactorProtection>,
+    wrapped_imk: WrappedKey,
+    format_version: u16,
+}
+
+impl LegacyProfile {
+    fn migrate(self) -> Result<Profile, VaultError> {
+        if !(crate::MIN_SUPPORTED_VAULT_FORMAT_VERSION..crate::PROFILE_IDENTIFIER_FORMAT_VERSION)
+            .contains(&self.format_version)
+        {
+            return Err(VaultError::UnsupportedVersion);
+        }
+        let identifier = self.id.clone();
+        Ok(Profile {
+            id: self.id,
+            identifier,
+            name: self.name,
+            description: self.description,
+            enabled: self.enabled,
+            factors: self.factors,
+            wrapped_imk: self.wrapped_imk,
+            format_version: VAULT_FORMAT_VERSION,
+        })
+    }
+}
+
+/// Container layout used before profile records carried identifiers. The
+/// remaining fields are unchanged; entries stay opaque ciphertext here.
+#[derive(serde::Deserialize)]
+struct LegacyVaultFile {
+    magic: [u8; 8],
+    format_version: u16,
+    vault_id: [u8; 16],
+    master: MasterWrapper,
+    wrapped_vek: WrappedKey,
+    profiles: Vec<LegacyProfile>,
+    entries: Vec<EncryptedEntry>,
+}
+
+impl LegacyVaultFile {
+    fn migrate(self) -> Result<VaultFile, VaultError> {
+        let mut profiles = Vec::with_capacity(self.profiles.len());
+        for profile in self.profiles {
+            profiles.push(profile.migrate()?);
+        }
+        Ok(VaultFile {
+            magic: self.magic,
+            format_version: self.format_version,
+            vault_id: self.vault_id,
+            master: self.master,
+            wrapped_vek: self.wrapped_vek,
+            profiles,
+            entries: self.entries,
+        })
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct VaultHeader {
+    magic: [u8; 8],
+    format_version: u16,
+}
+
+fn normalize_identifier(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.len() > MAX_IDENTIFIER_LEN
         || trimmed.chars().any(char::is_control)
     {
-        return Err(VaultError::InvalidIdentifier);
+        None
+    } else {
+        Some(trimmed.to_string())
     }
-    Ok(trimmed.to_string())
 }
 
 fn supported_version(version: u16) -> bool {
@@ -206,13 +284,32 @@ impl Vault {
 
     pub fn load(path: &Path) -> Result<Self, VaultError> {
         let bytes = persistence::read(path)?;
-        let file: VaultFile = Self::decode(&bytes)?;
+        let file = Self::decode_file(&bytes)?;
         Self::validate(&file)?;
         Ok(Self {
             path: path.to_path_buf(),
             file,
             unlocked: None,
         })
+    }
+
+    /// Decode the container, migrating profile records from earlier format
+    /// versions while preserving the container's original version so entries
+    /// can still be decoded with their historical layout.
+    fn decode_file(bytes: &[u8]) -> Result<VaultFile, VaultError> {
+        let header: VaultHeader = Self::decode(bytes)?;
+        if header.magic != MAGIC {
+            return Err(VaultError::Corrupt);
+        }
+        if !supported_version(header.format_version) {
+            return Err(VaultError::UnsupportedVersion);
+        }
+        if header.format_version >= crate::PROFILE_IDENTIFIER_FORMAT_VERSION {
+            Self::decode(bytes)
+        } else {
+            let legacy: LegacyVaultFile = Self::decode(bytes)?;
+            legacy.migrate()
+        }
     }
 
     fn validate(file: &VaultFile) -> Result<(), VaultError> {
@@ -300,22 +397,25 @@ impl Vault {
         .map_err(|_| VaultError::Corrupt)?;
 
         let mut entries = HashMap::with_capacity(self.file.entries.len());
-        let legacy = self.file.format_version < VAULT_FORMAT_VERSION;
+        let legacy = self.file.format_version < crate::ENTRY_IDENTIFIER_FORMAT_VERSION;
         for encrypted in &self.file.entries {
             let aad = crypto::aad_entry(&self.file.vault_id, &encrypted.id);
             let plaintext = Zeroizing::new(
                 encryption::decrypt(&vek, &encrypted.nonce, &encrypted.ciphertext, &aad)
                     .map_err(|_| VaultError::Corrupt)?,
             );
-            let entry = if legacy {
+            let mut entry = if legacy {
                 Self::decode::<LegacyEntry>(&plaintext)?.migrate()?
             } else {
                 let entry: Entry = Self::decode(&plaintext)?;
-                if entry.format_version != VAULT_FORMAT_VERSION {
+                if !(crate::ENTRY_IDENTIFIER_FORMAT_VERSION..=VAULT_FORMAT_VERSION)
+                    .contains(&entry.format_version)
+                {
                     return Err(VaultError::UnsupportedVersion);
                 }
                 entry
             };
+            entry.format_version = VAULT_FORMAT_VERSION;
             if entry.id != encrypted.id {
                 return Err(VaultError::Corrupt);
             }
@@ -367,7 +467,8 @@ impl Vault {
 
     pub fn add_entry(&mut self, input: EntryInput) -> Result<String, VaultError> {
         self.unlocked()?;
-        let identifier = normalize_identifier(&input.identifier)?;
+        let identifier =
+            normalize_identifier(&input.identifier).ok_or(VaultError::InvalidIdentifier)?;
         if self.identifier_conflict(&identifier, None)? {
             return Err(VaultError::IdentifierExists);
         }
@@ -410,7 +511,8 @@ impl Vault {
 
     pub fn edit_entry(&mut self, id: &str, input: EntryInput) -> Result<(), VaultError> {
         self.unlocked()?;
-        let identifier = normalize_identifier(&input.identifier)?;
+        let identifier =
+            normalize_identifier(&input.identifier).ok_or(VaultError::InvalidIdentifier)?;
         if self.identifier_conflict(&identifier, Some(id))? {
             return Err(VaultError::IdentifierExists);
         }
@@ -492,26 +594,48 @@ impl Vault {
         Ok(out)
     }
 
+    fn profile_identifier_conflict(&self, identifier: &str) -> bool {
+        self.file
+            .profiles
+            .iter()
+            .any(|profile| profile.identifier == identifier)
+    }
+
+    fn profile_id_for_identifier(&self, identifier: &str) -> Result<String, VaultError> {
+        manager::find_by_identifier(&self.file.profiles, identifier)
+            .map(|profile| profile.id.clone())
+            .ok_or(VaultError::ProfileNotFound)
+    }
+
     pub fn create_password_profile(
         &mut self,
+        identifier: String,
         name: String,
         description: String,
         password: &str,
     ) -> Result<String, VaultError> {
-        self.create_password_profile_factors(name, description, &[password.to_string()])
+        self.create_password_profile_factors(identifier, name, description, &[password.to_string()])
     }
 
     pub fn create_password_profile_factors(
         &mut self,
+        identifier: String,
         name: String,
         description: String,
         passwords: &[String],
     ) -> Result<String, VaultError> {
+        self.unlocked()?;
+        let identifier =
+            normalize_identifier(&identifier).ok_or(VaultError::InvalidProfileIdentifier)?;
+        if self.profile_identifier_conflict(&identifier) {
+            return Err(VaultError::ProfileIdentifierExists);
+        }
         let id = new_id();
         let profile = {
             let unlocked = self.unlocked()?;
             Profile::create_password_factors(
                 id.clone(),
+                identifier,
                 name,
                 description,
                 &self.file.vault_id,
@@ -542,6 +666,16 @@ impl Vault {
         self.save()
     }
 
+    pub fn change_profile_password_by_identifier(
+        &mut self,
+        identifier: &str,
+        old_password: &str,
+        new_password: &str,
+    ) -> Result<(), VaultError> {
+        let id = self.profile_id_for_identifier(identifier)?;
+        self.change_profile_password(&id, old_password, new_password)
+    }
+
     pub fn delete_profile(&mut self, id: &str) -> Result<(), VaultError> {
         self.unlocked()?;
         if manager::find(&self.file.profiles, id).is_none() {
@@ -556,6 +690,11 @@ impl Vault {
         self.save()
     }
 
+    pub fn delete_profile_by_identifier(&mut self, identifier: &str) -> Result<(), VaultError> {
+        let id = self.profile_id_for_identifier(identifier)?;
+        self.delete_profile(&id)
+    }
+
     pub fn set_profile_enabled(&mut self, id: &str, enabled: bool) -> Result<(), VaultError> {
         self.unlocked()?;
         {
@@ -568,6 +707,15 @@ impl Vault {
             profile.enabled = enabled;
         }
         self.save()
+    }
+
+    pub fn set_profile_enabled_by_identifier(
+        &mut self,
+        identifier: &str,
+        enabled: bool,
+    ) -> Result<(), VaultError> {
+        let id = self.profile_id_for_identifier(identifier)?;
+        self.set_profile_enabled(&id, enabled)
     }
 
     pub fn list_profiles(&self) -> Vec<ProfileSummary> {
@@ -612,7 +760,7 @@ impl Vault {
 
     pub fn restore(&mut self, source: &Path) -> Result<(), VaultError> {
         let bytes = persistence::read(source)?;
-        let file: VaultFile = Self::decode(&bytes)?;
+        let file = Self::decode_file(&bytes)?;
         Self::validate(&file)?;
         persistence::write_atomic(&self.path, &bytes)?;
         self.file = file;

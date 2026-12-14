@@ -67,10 +67,10 @@ fn profiles_recover_same_imk_independently() {
     let id = vault.add_entry(input("mail", "pw")).unwrap();
 
     let profile1 = vault
-        .create_password_profile("p1".into(), String::new(), "pass1")
+        .create_password_profile("profile-1".into(), "p1".into(), String::new(), "pass1")
         .unwrap();
     let profile2 = vault
-        .create_password_profile("p2".into(), String::new(), "pass2")
+        .create_password_profile("profile-2".into(), "p2".into(), String::new(), "pass2")
         .unwrap();
 
     vault.lock();
@@ -107,7 +107,7 @@ fn wrong_profile_password_fails() {
     let path = dir.path().join("vault.bin");
     let mut vault = Vault::create(&path, "master").unwrap();
     let profile = vault
-        .create_password_profile("p".into(), String::new(), "right")
+        .create_password_profile("profile-p".into(), "p".into(), String::new(), "right")
         .unwrap();
     vault.lock();
     assert!(vault
@@ -171,7 +171,7 @@ fn changing_profile_password_keeps_entries_readable() {
     let mut vault = Vault::create(&path, "master").unwrap();
     let id = vault.add_entry(input("mail", "pw")).unwrap();
     let profile = vault
-        .create_password_profile("p".into(), String::new(), "old")
+        .create_password_profile("profile-p".into(), "p".into(), String::new(), "old")
         .unwrap();
 
     vault
@@ -196,6 +196,7 @@ fn multi_factor_profile_requires_all_passwords() {
 
     let profile = vault
         .create_password_profile_factors(
+            "profile-multi".into(),
             "multi".into(),
             String::new(),
             &["first".to_string(), "second".to_string()],
@@ -226,7 +227,7 @@ fn disabled_profile_cannot_unlock() {
     let path = dir.path().join("vault.bin");
     let mut vault = Vault::create(&path, "master").unwrap();
     let profile = vault
-        .create_password_profile("p".into(), String::new(), "pass")
+        .create_password_profile("profile-p".into(), "p".into(), String::new(), "pass")
         .unwrap();
     vault.set_profile_enabled(&profile, false).unwrap();
 
@@ -506,4 +507,191 @@ fn legacy_v1_entries_are_migrated_to_identifiers() {
             .password,
         "pw"
     );
+}
+
+#[test]
+fn profile_identifiers_must_be_unique_and_non_empty() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("vault.bin");
+    let mut vault = Vault::create(&path, "master").unwrap();
+
+    vault
+        .create_password_profile("laptop".into(), "laptop".into(), String::new(), "pw")
+        .unwrap();
+    assert!(matches!(
+        vault.create_password_profile("laptop".into(), "duplicate".into(), String::new(), "pw"),
+        Err(VaultError::ProfileIdentifierExists)
+    ));
+    assert!(matches!(
+        vault.create_password_profile("   ".into(), "blank".into(), String::new(), "pw"),
+        Err(VaultError::InvalidProfileIdentifier)
+    ));
+    assert!(matches!(
+        vault.create_password_profile("bad\nname".into(), "control".into(), String::new(), "pw"),
+        Err(VaultError::InvalidProfileIdentifier)
+    ));
+
+    vault
+        .create_password_profile("  trimmed  ".into(), "trim".into(), String::new(), "pw")
+        .unwrap();
+    assert!(vault
+        .list_profiles()
+        .iter()
+        .any(|profile| profile.identifier == "trimmed"));
+}
+
+#[test]
+fn profile_lookup_and_mutation_by_identifier() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("vault.bin");
+    let mut vault = Vault::create(&path, "master").unwrap();
+    let entry = vault.add_entry(input("mail", "pw")).unwrap();
+    let profile = vault
+        .create_password_profile("laptop".into(), "laptop".into(), String::new(), "old")
+        .unwrap();
+
+    vault
+        .change_profile_password_by_identifier("laptop", "old", "new")
+        .unwrap();
+    vault
+        .set_profile_enabled_by_identifier("laptop", false)
+        .unwrap();
+    vault.lock();
+    assert!(vault
+        .unlock_profile(&profile, &["new".to_string()])
+        .is_err());
+
+    vault.unlock_master("master").unwrap();
+    vault
+        .set_profile_enabled_by_identifier("laptop", true)
+        .unwrap();
+    vault.lock();
+    vault
+        .unlock_profile(&profile, &["new".to_string()])
+        .unwrap();
+    assert_eq!(vault.get_entry(&entry).unwrap().password, "pw");
+
+    vault.lock();
+    vault.unlock_master("master").unwrap();
+    vault.delete_profile_by_identifier("laptop").unwrap();
+    assert!(vault.list_profiles().is_empty());
+    assert!(matches!(
+        vault.delete_profile_by_identifier("laptop"),
+        Err(VaultError::ProfileNotFound)
+    ));
+}
+
+#[test]
+fn profile_identifier_persists_across_reload() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("vault.bin");
+    let profile = {
+        let mut vault = Vault::create(&path, "master").unwrap();
+        let profile = vault
+            .create_password_profile("laptop".into(), "laptop".into(), String::new(), "pw")
+            .unwrap();
+        vault.lock();
+        profile
+    };
+
+    let mut vault = Vault::load(&path).unwrap();
+    let profiles = vault.list_profiles();
+    assert_eq!(profiles.len(), 1);
+    assert_eq!(profiles[0].identifier, "laptop");
+    assert_eq!(profiles[0].id, profile);
+    vault.unlock_profile(&profile, &["pw".to_string()]).unwrap();
+}
+
+#[test]
+fn legacy_v2_profiles_are_migrated_to_identifiers() {
+    use secretd::auth::master;
+    use secretd::auth::profile::{FactorProtection, Profile};
+    use secretd::crypto::{self, kdf, key_wrapping, key_wrapping::WrappedKey, Key};
+    use secretd::vault::format::{EncryptedEntry, MAGIC};
+    use serde::Serialize;
+
+    #[derive(Serialize)]
+    struct LegacyProfile {
+        id: String,
+        name: String,
+        description: String,
+        enabled: bool,
+        factors: Vec<FactorProtection>,
+        wrapped_imk: WrappedKey,
+        format_version: u16,
+    }
+
+    #[derive(Serialize)]
+    struct LegacyVaultFile {
+        magic: [u8; 8],
+        format_version: u16,
+        vault_id: [u8; 16],
+        master: master::MasterWrapper,
+        wrapped_vek: WrappedKey,
+        profiles: Vec<LegacyProfile>,
+        entries: Vec<EncryptedEntry>,
+    }
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("vault.bin");
+
+    let vault_id = crypto::random_bytes::<16>();
+    let imk = Key::generate();
+    let vek = Key::generate();
+    let master = master::create("master", &vault_id, &imk).unwrap();
+    let vek_kek = kdf::hkdf_sha256(imk.as_bytes(), &[], b"secretd/vek-kek").unwrap();
+    let wrapped_vek = key_wrapping::wrap(&vek_kek, &vek, &crypto::aad_vek(&vault_id)).unwrap();
+
+    let profile_id = "legacy-profile-id".to_string();
+    let created = Profile::create_password_factors(
+        profile_id.clone(),
+        "temporary-identifier".into(),
+        "legacy".into(),
+        String::new(),
+        &vault_id,
+        &imk,
+        &["pw".to_string()],
+    )
+    .unwrap();
+    let legacy = LegacyProfile {
+        id: created.id.clone(),
+        name: created.name.clone(),
+        description: created.description.clone(),
+        enabled: created.enabled,
+        factors: created.factors.clone(),
+        wrapped_imk: created.wrapped_imk.clone(),
+        format_version: 2,
+    };
+
+    let file = LegacyVaultFile {
+        magic: MAGIC,
+        format_version: 2,
+        vault_id,
+        master,
+        wrapped_vek,
+        profiles: vec![legacy],
+        entries: Vec::new(),
+    };
+    fs::write(&path, bincode::serialize(&file).unwrap()).unwrap();
+
+    let mut vault = Vault::load(&path).unwrap();
+    let profiles = vault.list_profiles();
+    assert_eq!(profiles.len(), 1);
+    assert_eq!(profiles[0].id, profile_id);
+    assert_eq!(profiles[0].identifier, profile_id);
+
+    // The migrated profile still unlocks the vault.
+    vault
+        .unlock_profile(&profile_id, &["pw".to_string()])
+        .unwrap();
+    assert!(vault.is_unlocked());
+
+    // Saving rewrites the container in the current format; migration is stable.
+    vault.save().unwrap();
+    drop(vault);
+    let mut reloaded = Vault::load(&path).unwrap();
+    assert_eq!(reloaded.list_profiles()[0].identifier, profile_id);
+    reloaded
+        .unlock_profile(&profile_id, &["pw".to_string()])
+        .unwrap();
 }

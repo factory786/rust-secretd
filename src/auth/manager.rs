@@ -4,6 +4,10 @@ pub fn find<'a>(profiles: &'a [Profile], id: &str) -> Option<&'a Profile> {
     profiles.iter().find(|p| p.id == id)
 }
 
+pub fn find_by_identifier<'a>(profiles: &'a [Profile], identifier: &str) -> Option<&'a Profile> {
+    profiles.iter().find(|p| p.identifier == identifier)
+}
+
 pub fn find_mut<'a>(profiles: &'a mut [Profile], id: &str) -> Option<&'a mut Profile> {
     profiles.iter_mut().find(|p| p.id == id)
 }

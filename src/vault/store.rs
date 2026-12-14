@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use zeroize::Zeroizing;
@@ -8,7 +8,9 @@ use crate::auth::{
     profile::{Profile, ProfileSummary},
 };
 use crate::crypto::{self, encryption, kdf, key_wrapping, Key};
-use crate::vault::entry::{new_id, now_unix, Entry, EntryInput, EntrySummary, EntryView};
+use crate::vault::entry::{
+    new_id, now_unix, Entry, EntryFilter, EntryInput, EntrySummary, EntryView, MAX_IDENTIFIER_LEN,
+};
 use crate::vault::format::{EncryptedEntry, VaultFile, MAGIC};
 use crate::vault::persistence;
 use crate::VAULT_FORMAT_VERSION;
@@ -23,6 +25,10 @@ pub enum VaultError {
     Locked,
     #[error("entry not found")]
     EntryNotFound,
+    #[error("entry identifier already exists")]
+    IdentifierExists,
+    #[error("invalid entry identifier")]
+    InvalidIdentifier,
     #[error("profile not found")]
     ProfileNotFound,
     #[error("cannot remove the final recovery mechanism")]
@@ -41,6 +47,113 @@ pub enum VaultError {
     Codec(String),
     #[error("auth error: {0}")]
     AuthError(#[from] auth::AuthError),
+}
+
+/// Entry layout written by container format version 1 (before user-supplied
+/// identifiers existed). Used only to read and migrate legacy vaults.
+#[derive(serde::Deserialize)]
+struct LegacyEntry {
+    id: String,
+    title: String,
+    username: String,
+    password: String,
+    url: String,
+    notes: String,
+    attributes: BTreeMap<String, String>,
+    created: u64,
+    modified: u64,
+    format_version: u16,
+}
+
+impl LegacyEntry {
+    fn migrate(self) -> Result<Entry, VaultError> {
+        if self.format_version != crate::MIN_SUPPORTED_VAULT_FORMAT_VERSION {
+            return Err(VaultError::UnsupportedVersion);
+        }
+        let identifier = self.id.clone();
+        Ok(Entry {
+            id: self.id,
+            identifier,
+            title: self.title,
+            username: self.username,
+            password: self.password,
+            url: self.url,
+            notes: self.notes,
+            attributes: self.attributes,
+            created: self.created,
+            modified: self.modified,
+            format_version: VAULT_FORMAT_VERSION,
+        })
+    }
+}
+
+fn normalize_identifier(raw: &str) -> Result<String, VaultError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_IDENTIFIER_LEN
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(VaultError::InvalidIdentifier);
+    }
+    Ok(trimmed.to_string())
+}
+
+fn supported_version(version: u16) -> bool {
+    (crate::MIN_SUPPORTED_VAULT_FORMAT_VERSION..=VAULT_FORMAT_VERSION).contains(&version)
+}
+
+fn matches_text(entry: &Entry, needle: &str) -> bool {
+    entry.identifier.to_lowercase().contains(needle)
+        || entry.title.to_lowercase().contains(needle)
+        || entry.username.to_lowercase().contains(needle)
+        || entry.url.to_lowercase().contains(needle)
+        || entry.notes.to_lowercase().contains(needle)
+        || entry.attributes.iter().any(|(key, value)| {
+            key.to_lowercase().contains(needle) || value.to_lowercase().contains(needle)
+        })
+}
+
+fn matches_filter(entry: &Entry, filter: &EntryFilter) -> bool {
+    if let Some(identifier) = &filter.identifier {
+        if entry.identifier != *identifier {
+            return false;
+        }
+    }
+
+    match (&filter.key, &filter.value) {
+        (Some(key), value) => {
+            let key = key.to_lowercase();
+            let value = value.as_ref().map(|v| v.to_lowercase());
+            let found = entry.attributes.iter().any(|(entry_key, entry_value)| {
+                entry_key.to_lowercase() == key
+                    && value
+                        .as_ref()
+                        .is_none_or(|needle| entry_value.to_lowercase().contains(needle))
+            });
+            if !found {
+                return false;
+            }
+        }
+        (None, Some(value)) => {
+            let needle = value.to_lowercase();
+            if !entry
+                .attributes
+                .values()
+                .any(|entry_value| entry_value.to_lowercase().contains(&needle))
+            {
+                return false;
+            }
+        }
+        (None, None) => {}
+    }
+
+    if let Some(query) = &filter.query {
+        if !matches_text(entry, &query.to_lowercase()) {
+            return false;
+        }
+    }
+
+    true
 }
 
 struct Unlocked {
@@ -106,13 +219,13 @@ impl Vault {
         if file.magic != MAGIC {
             return Err(VaultError::Corrupt);
         }
-        if file.format_version != VAULT_FORMAT_VERSION {
+        if !supported_version(file.format_version) {
             return Err(VaultError::UnsupportedVersion);
         }
         let unsupported = file
             .profiles
             .iter()
-            .any(|p| p.format_version != VAULT_FORMAT_VERSION);
+            .any(|p| !supported_version(p.format_version));
         if unsupported {
             return Err(VaultError::UnsupportedVersion);
         }
@@ -187,22 +300,34 @@ impl Vault {
         .map_err(|_| VaultError::Corrupt)?;
 
         let mut entries = HashMap::with_capacity(self.file.entries.len());
+        let legacy = self.file.format_version < VAULT_FORMAT_VERSION;
         for encrypted in &self.file.entries {
             let aad = crypto::aad_entry(&self.file.vault_id, &encrypted.id);
             let plaintext = Zeroizing::new(
                 encryption::decrypt(&vek, &encrypted.nonce, &encrypted.ciphertext, &aad)
                     .map_err(|_| VaultError::Corrupt)?,
             );
-            let entry: Entry = Self::decode(&plaintext)?;
-            if entry.format_version != VAULT_FORMAT_VERSION {
-                return Err(VaultError::UnsupportedVersion);
-            }
+            let entry = if legacy {
+                Self::decode::<LegacyEntry>(&plaintext)?.migrate()?
+            } else {
+                let entry: Entry = Self::decode(&plaintext)?;
+                if entry.format_version != VAULT_FORMAT_VERSION {
+                    return Err(VaultError::UnsupportedVersion);
+                }
+                entry
+            };
             if entry.id != encrypted.id {
                 return Err(VaultError::Corrupt);
             }
             entries.insert(entry.id.clone(), entry);
         }
 
+        let unique: HashSet<&str> = entries.values().map(|e| e.identifier.as_str()).collect();
+        if unique.len() != entries.len() {
+            return Err(VaultError::Corrupt);
+        }
+
+        self.file.format_version = VAULT_FORMAT_VERSION;
         self.unlocked = Some(Unlocked { imk, vek, entries });
         Ok(())
     }
@@ -219,12 +344,38 @@ impl Vault {
         self.unlocked.as_mut().ok_or(VaultError::Locked)
     }
 
+    fn identifier_conflict(
+        &self,
+        identifier: &str,
+        except_id: Option<&str>,
+    ) -> Result<bool, VaultError> {
+        Ok(self
+            .unlocked()?
+            .entries
+            .values()
+            .any(|entry| entry.identifier == identifier && except_id != Some(entry.id.as_str())))
+    }
+
+    fn id_for_identifier(&self, identifier: &str) -> Result<String, VaultError> {
+        self.unlocked()?
+            .entries
+            .values()
+            .find(|entry| entry.identifier == identifier)
+            .map(|entry| entry.id.clone())
+            .ok_or(VaultError::EntryNotFound)
+    }
+
     pub fn add_entry(&mut self, input: EntryInput) -> Result<String, VaultError> {
         self.unlocked()?;
+        let identifier = normalize_identifier(&input.identifier)?;
+        if self.identifier_conflict(&identifier, None)? {
+            return Err(VaultError::IdentifierExists);
+        }
         let id = new_id();
         let now = now_unix();
         let entry = Entry {
             id: id.clone(),
+            identifier,
             title: input.title,
             username: input.username,
             password: input.password,
@@ -248,13 +399,28 @@ impl Vault {
             .ok_or(VaultError::EntryNotFound)
     }
 
+    pub fn get_entry_by_identifier(&self, identifier: &str) -> Result<EntryView, VaultError> {
+        self.unlocked()?
+            .entries
+            .values()
+            .find(|entry| entry.identifier == identifier)
+            .map(Entry::view)
+            .ok_or(VaultError::EntryNotFound)
+    }
+
     pub fn edit_entry(&mut self, id: &str, input: EntryInput) -> Result<(), VaultError> {
+        self.unlocked()?;
+        let identifier = normalize_identifier(&input.identifier)?;
+        if self.identifier_conflict(&identifier, Some(id))? {
+            return Err(VaultError::IdentifierExists);
+        }
         {
             let entry = self
                 .unlocked_mut()?
                 .entries
                 .get_mut(id)
                 .ok_or(VaultError::EntryNotFound)?;
+            entry.identifier = identifier;
             entry.title = input.title;
             entry.username = input.username;
             entry.password = input.password;
@@ -266,6 +432,15 @@ impl Vault {
         self.save()
     }
 
+    pub fn edit_entry_by_identifier(
+        &mut self,
+        identifier: &str,
+        input: EntryInput,
+    ) -> Result<(), VaultError> {
+        let id = self.id_for_identifier(identifier)?;
+        self.edit_entry(&id, input)
+    }
+
     pub fn delete_entry(&mut self, id: &str) -> Result<(), VaultError> {
         if self.unlocked_mut()?.entries.remove(id).is_none() {
             return Err(VaultError::EntryNotFound);
@@ -273,21 +448,32 @@ impl Vault {
         self.save()
     }
 
+    pub fn delete_entry_by_identifier(&mut self, identifier: &str) -> Result<(), VaultError> {
+        let id = self.id_for_identifier(identifier)?;
+        self.delete_entry(&id)
+    }
+
     pub fn search_entries(&self, query: &str) -> Result<Vec<EntrySummary>, VaultError> {
-        let needle = query.to_lowercase();
+        self.find_entries(&EntryFilter {
+            query: Some(query.to_string()),
+            ..EntryFilter::default()
+        })
+    }
+
+    /// Search decrypted entries with structured filters combined using AND.
+    pub fn find_entries(&self, filter: &EntryFilter) -> Result<Vec<EntrySummary>, VaultError> {
         let mut out: Vec<EntrySummary> = self
             .unlocked()?
             .entries
             .values()
-            .filter(|e| {
-                e.title.to_lowercase().contains(&needle)
-                    || e.username.to_lowercase().contains(&needle)
-                    || e.url.to_lowercase().contains(&needle)
-                    || e.notes.to_lowercase().contains(&needle)
-            })
+            .filter(|entry| matches_filter(entry, filter))
             .map(Entry::summary)
             .collect();
-        out.sort_by(|a, b| a.title.cmp(&b.title));
+        out.sort_by(|a, b| {
+            a.title
+                .cmp(&b.title)
+                .then_with(|| a.identifier.cmp(&b.identifier))
+        });
         Ok(out)
     }
 
@@ -298,7 +484,11 @@ impl Vault {
             .values()
             .map(Entry::summary)
             .collect();
-        out.sort_by(|a, b| a.title.cmp(&b.title));
+        out.sort_by(|a, b| {
+            a.title
+                .cmp(&b.title)
+                .then_with(|| a.identifier.cmp(&b.identifier))
+        });
         Ok(out)
     }
 

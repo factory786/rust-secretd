@@ -42,6 +42,7 @@ async fn daemon_end_to_end() {
     wait_for_socket(&socket_path).await;
 
     let input = EntryInput {
+        identifier: "mail".into(),
         title: "mail".into(),
         username: "user".into(),
         password: "p".into(),
@@ -79,6 +80,37 @@ async fn daemon_end_to_end() {
     {
         ResponseData::Entry(view) => assert_eq!(view.password, "p"),
         _ => panic!("expected entry"),
+    }
+
+    // The user-supplied identifier locates the same entry.
+    match send(
+        &socket_path,
+        Command::EntryGetByIdentifier {
+            identifier: "mail".into(),
+        },
+    )
+    .await
+    .unwrap()
+    {
+        ResponseData::Entry(view) => {
+            assert_eq!(view.id, id);
+            assert_eq!(view.identifier, "mail");
+        }
+        _ => panic!("expected entry"),
+    }
+
+    match send(
+        &socket_path,
+        Command::EntryFind(secretd::vault::entry::EntryFilter {
+            identifier: Some("mail".into()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap()
+    {
+        ResponseData::Entries(list) => assert_eq!(list.len(), 1),
+        _ => panic!("expected entries"),
     }
 
     // Lock, then retrieval must fail.
@@ -121,6 +153,7 @@ async fn concurrent_clients_do_not_corrupt_store() {
         let socket = socket_path.clone();
         tasks.push(tokio::spawn(async move {
             let input = EntryInput {
+                identifier: format!("t{index}"),
                 title: format!("t{index}"),
                 username: "u".into(),
                 password: format!("p{index}"),

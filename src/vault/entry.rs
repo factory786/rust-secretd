@@ -3,10 +3,16 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
+/// Maximum accepted length of a user-supplied entry identifier.
+pub const MAX_IDENTIFIER_LEN: usize = 255;
+
 /// A decrypted vault entry. Sensitive string fields are zeroized on drop.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Entry {
+    /// Internal, system-generated id used for storage and associated data.
     pub id: String,
+    /// User-supplied identifier, unique within the vault.
+    pub identifier: String,
     pub title: String,
     pub username: String,
     pub password: String,
@@ -31,6 +37,7 @@ impl Drop for Entry {
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct EntryInput {
+    pub identifier: String,
     pub title: String,
     pub username: String,
     pub password: String,
@@ -39,9 +46,23 @@ pub struct EntryInput {
     pub attributes: BTreeMap<String, String>,
 }
 
+/// Structured search filter. All supplied fields are combined with AND.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct EntryFilter {
+    /// Free-text query matched across identifier, fields, and attributes.
+    pub query: Option<String>,
+    /// Exact user-supplied identifier.
+    pub identifier: Option<String>,
+    /// Attribute key (case-insensitive exact match).
+    pub key: Option<String>,
+    /// Attribute value (case-insensitive substring match).
+    pub value: Option<String>,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct EntrySummary {
     pub id: String,
+    pub identifier: String,
     pub title: String,
     pub username: String,
     pub url: String,
@@ -51,6 +72,7 @@ pub struct EntrySummary {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct EntryView {
     pub id: String,
+    pub identifier: String,
     pub title: String,
     pub username: String,
     pub password: String,
@@ -76,6 +98,7 @@ impl Entry {
     pub fn summary(&self) -> EntrySummary {
         EntrySummary {
             id: self.id.clone(),
+            identifier: self.identifier.clone(),
             title: self.title.clone(),
             username: self.username.clone(),
             url: self.url.clone(),
@@ -85,6 +108,7 @@ impl Entry {
     pub fn view(&self) -> EntryView {
         EntryView {
             id: self.id.clone(),
+            identifier: self.identifier.clone(),
             title: self.title.clone(),
             username: self.username.clone(),
             password: self.password.clone(),

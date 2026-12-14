@@ -45,7 +45,7 @@ manually.
 |---|---|---|---|
 | Foundation and architecture | 3 | 0 | 0 |
 | Cryptography and key hierarchy | 7 | 0 | 1 |
-| Vault and persistence | 6 | 0 | 2 |
+| Vault and persistence | 7 | 0 | 2 |
 | Authentication and profiles | 8 | 0 | 1 |
 | Daemon and session | 5 | 0 | 1 |
 | IPC and CLI | 5 | 1 | 1 |
@@ -199,6 +199,29 @@ no encrypted search index at rest.
 ### G19 — Multiple independent vaults ⬜
 Support more than one vault in a daemon instance.
 **References:** `DESIGN.md` §19 (future extension).
+
+### G51 — User-supplied entry identifiers and key-value search ✅
+Entries carry a user-supplied identifier that is unique within the vault and
+can be used to locate an entry exactly. Entries continue to store arbitrary
+key-value attributes, and search supports free text plus structured matching by
+identifier and attribute pairs.
+
+**Implementation:** `Entry`, `EntryInput`, `EntrySummary`, `EntryView`, and
+`EntryFilter` in `src/vault/entry.rs`; `Vault::{add_entry, edit_entry,
+get_entry_by_identifier, edit_entry_by_identifier, delete_entry_by_identifier,
+find_entries, search_entries}` in `src/vault/store.rs` validate identifiers and
+enforce uniqueness; `Command::{EntryGetByIdentifier, EntryEditByIdentifier,
+EntryDeleteByIdentifier, EntryFind}` in `src/ipc/protocol.rs`; daemon dispatch
+in `src/daemon/server.rs`; CLI `entry add|get|edit|delete|search` identifier and
+attribute flags in `src/cli/commands.rs`. The container format is bumped to
+version 2 with a read-time migration from version 1 (legacy entries use their
+system id as the initial identifier).
+**Tests:** `tests/vault.rs::identifiers_must_be_unique_and_non_empty`,
+`lookup_and_mutation_by_identifier`, `search_by_identifier_attribute_and_text`,
+`identifier_persists_across_reload`, `legacy_v1_entries_are_migrated_to_identifiers`,
+and daemon identifier lookup in `tests/daemon.rs::daemon_end_to_end`.
+**Commit:** _pending_.
+**References:** `REQUIREMENTS.md` §3, `DESIGN.md` §6.1, §6.2, §6.4.
 
 ---
 

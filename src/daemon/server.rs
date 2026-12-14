@@ -238,9 +238,26 @@ fn handle_command(
             Ok(ResponseData::Entry(view))
         }
 
+        Command::EntryGetByIdentifier { identifier } => {
+            let view = st
+                .vault
+                .get_entry_by_identifier(&identifier)
+                .map_err(|e| map_vault_error(&e))?;
+            st.session.touch();
+            Ok(ResponseData::Entry(view))
+        }
+
         Command::EntryEdit { id, input } => {
             st.vault
                 .edit_entry(&id, input)
+                .map_err(|e| map_vault_error(&e))?;
+            st.session.touch();
+            Ok(ResponseData::Ok)
+        }
+
+        Command::EntryEditByIdentifier { identifier, input } => {
+            st.vault
+                .edit_entry_by_identifier(&identifier, input)
                 .map_err(|e| map_vault_error(&e))?;
             st.session.touch();
             Ok(ResponseData::Ok)
@@ -252,6 +269,23 @@ fn handle_command(
                 .map_err(|e| map_vault_error(&e))?;
             st.session.touch();
             Ok(ResponseData::Ok)
+        }
+
+        Command::EntryDeleteByIdentifier { identifier } => {
+            st.vault
+                .delete_entry_by_identifier(&identifier)
+                .map_err(|e| map_vault_error(&e))?;
+            st.session.touch();
+            Ok(ResponseData::Ok)
+        }
+
+        Command::EntryFind(filter) => {
+            let results = st
+                .vault
+                .find_entries(&filter)
+                .map_err(|e| map_vault_error(&e))?;
+            st.session.touch();
+            Ok(ResponseData::Entries(results))
         }
 
         Command::EntrySearch { query } => {
@@ -354,6 +388,8 @@ fn map_vault_error(error: &VaultError) -> ProtocolError {
         VaultError::Locked => ProtocolError::Locked,
         VaultError::Auth => ProtocolError::AuthenticationFailed,
         VaultError::EntryNotFound => ProtocolError::EntryNotFound,
+        VaultError::IdentifierExists => ProtocolError::IdentifierExists,
+        VaultError::InvalidIdentifier => ProtocolError::InvalidIdentifier,
         VaultError::ProfileNotFound => ProtocolError::ProfileNotFound,
         VaultError::LastRecovery => ProtocolError::LastRecovery,
         VaultError::Corrupt | VaultError::UnsupportedVersion => ProtocolError::VaultCorrupt,

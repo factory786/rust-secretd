@@ -116,7 +116,9 @@ impl Profile {
     /// IMK. All failures map to a single `InvalidCredentials` to avoid an
     /// authentication oracle.
     pub fn unlock(&self, vault_id: &[u8], credentials: &[String]) -> Result<Key, AuthError> {
-        if self.format_version != crate::VAULT_FORMAT_VERSION {
+        if !(crate::MIN_SUPPORTED_VAULT_FORMAT_VERSION..=crate::VAULT_FORMAT_VERSION)
+            .contains(&self.format_version)
+        {
             return Err(AuthError::UnsupportedVersion);
         }
         if !self.enabled {

@@ -554,13 +554,14 @@ Vault
  |
  +-- Entry 1
  |     |
- |     +-- ID
+ |     +-- ID (system-generated, internal)
+ |     +-- Identifier (user-supplied, unique)
  |     +-- Title
  |     +-- Username
  |     +-- Password
  |     +-- URL
  |     +-- Notes
- |     +-- Custom Attributes
+ |     +-- Custom Attributes (key-value)
  |     +-- Created
  |     +-- Modified
  |
@@ -568,6 +569,11 @@ Vault
  |
  +-- Entry N
 ```
+
+The `ID` is an internal, randomly generated value used for cryptographic
+associated data and storage. The `Identifier` is a user-supplied label that is
+unique within the vault and is the primary human-facing way to locate an entry
+exactly.
 
 The schema shall remain extensible.
 
@@ -578,6 +584,14 @@ HashMap<String, SecretValue>
 ```
 
 The exact serialization format must support versioning and validation.
+
+Adding the user-supplied identifier changed the serialized entry layout. The
+container format version is therefore bumped from 1 to 2. Vaults written with
+format version 1 are still readable: legacy entries are decoded with their
+original layout and migrated in memory, using the system-generated entry id as
+the initial identifier. The migrated container is rewritten as version 2 on the
+next save. Profile records are unchanged and remain readable across the version
+boundary.
 
 ## 6.2 Entry Operations
 
@@ -593,6 +607,14 @@ The Vault Manager shall support:
 - Export through explicitly authorized operations.
 
 All modifications shall occur through the Vault Manager.
+
+Read, update and delete operations shall accept either the internal system id or
+the user-supplied identifier. Identifier-based operations locate the entry
+exactly and shall fail when no entry carries that identifier.
+
+Create and update shall validate that the identifier is non-empty, free of
+control characters, and unique within the vault. Changing an identifier shall
+not re-encrypt other entries.
 
 ## 6.3 Entry Encryption
 
@@ -614,6 +636,18 @@ Avoid exposing sensitive metadata through the persistent file format.
 Search operations shall be performed against decrypted in-memory entries while the vault is unlocked.
 
 The initial implementation shall not maintain a plaintext search index on disk.
+
+Search shall support:
+
+- Free-text matching across the identifier, title, username, URL, notes,
+  attribute keys and attribute values.
+- Exact matching by user-supplied identifier.
+- Structured matching by attribute key, optionally narrowed by an attribute
+  value substring.
+
+When several filters are supplied they are combined with AND semantics.
+Identifier matches are exact; text and attribute-value matches are
+case-insensitive substrings.
 
 Encrypted search indexes may be considered in a later phase if required.
 

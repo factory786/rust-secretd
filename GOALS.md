@@ -330,10 +330,11 @@ factors and v1/v2 factors migrate through the existing profile migration.
 **Tests:** `tests/vault.rs::typed_factors_create_and_unlock`,
 `profile_requires_at_least_one_password_factor`,
 `dummy_factors_do_not_weaken_password_protection`,
+`changing_password_preserves_dummy_factors`,
 `mixed_factors_survive_reload`,
 `legacy_v3_profiles_are_migrated_to_factor_entities`, and daemon typed factor
 coverage in `tests/daemon.rs::daemon_end_to_end`.
-**Commit:** _pending_.
+**Commit:** `4864fbb` (feature branch `feature/G53-factor-entity`).
 **References:** `REQUIREMENTS.md` §5, §6, `DESIGN.md` §5.1, §5.2, §6.1.
 
 ### G28 — Additional authentication providers ⬜

@@ -1,5 +1,6 @@
 use std::fs;
 
+use secretd::auth::profile::FactorKind;
 use secretd::vault::entry::{EntryFilter, EntryInput};
 use secretd::vault::store::{Vault, VaultError};
 use tempfile::tempdir;
@@ -605,10 +606,18 @@ fn profile_identifier_persists_across_reload() {
 #[test]
 fn legacy_v2_profiles_are_migrated_to_identifiers() {
     use secretd::auth::master;
-    use secretd::auth::profile::{FactorProtection, Profile};
+    use secretd::auth::profile::{FactorKind, Profile};
     use secretd::crypto::{self, kdf, key_wrapping, key_wrapping::WrappedKey, Key};
     use secretd::vault::format::{EncryptedEntry, MAGIC};
     use serde::Serialize;
+
+    #[derive(Serialize)]
+    struct LegacyFactorProtection {
+        provider: FactorKind,
+        salt: Vec<u8>,
+        kdf: kdf::KdfParams,
+        wrapped_share: WrappedKey,
+    }
 
     #[derive(Serialize)]
     struct LegacyProfile {
@@ -616,7 +625,7 @@ fn legacy_v2_profiles_are_migrated_to_identifiers() {
         name: String,
         description: String,
         enabled: bool,
-        factors: Vec<FactorProtection>,
+        factors: Vec<LegacyFactorProtection>,
         wrapped_imk: WrappedKey,
         format_version: u16,
     }
@@ -658,7 +667,19 @@ fn legacy_v2_profiles_are_migrated_to_identifiers() {
         name: created.name.clone(),
         description: created.description.clone(),
         enabled: created.enabled,
-        factors: created.factors.clone(),
+        factors: created
+            .factors
+            .iter()
+            .map(|factor| {
+                let protection = factor.protection.as_ref().unwrap();
+                LegacyFactorProtection {
+                    provider: factor.kind,
+                    salt: protection.salt.clone(),
+                    kdf: protection.kdf.clone(),
+                    wrapped_share: protection.wrapped_share.clone(),
+                }
+            })
+            .collect(),
         wrapped_imk: created.wrapped_imk.clone(),
         format_version: 2,
     };
@@ -693,5 +714,277 @@ fn legacy_v2_profiles_are_migrated_to_identifiers() {
     assert_eq!(reloaded.list_profiles()[0].identifier, profile_id);
     reloaded
         .unlock_profile(&profile_id, &["pw".to_string()])
+        .unwrap();
+}
+
+#[test]
+fn typed_factors_create_and_unlock() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("vault.bin");
+    let mut vault = Vault::create(&path, "master").unwrap();
+    let id = vault
+        .create_profile_with_factors(
+            "phone".into(),
+            "phone".into(),
+            String::new(),
+            &[
+                FactorKind::Password,
+                FactorKind::Bluetooth,
+                FactorKind::Fido,
+                FactorKind::Fingerprint,
+            ],
+            &["pw".to_string()],
+        )
+        .unwrap();
+
+    let profiles = vault.list_profiles();
+    let profile = profiles.iter().find(|profile| profile.id == id).unwrap();
+    assert_eq!(profile.factors.len(), 4);
+    assert_eq!(profile.factors[0].kind, FactorKind::Password);
+    assert!(profile.factors[0].functional);
+    for factor in &profile.factors[1..] {
+        assert_ne!(factor.kind, FactorKind::Password);
+        assert!(!factor.functional);
+    }
+
+    vault.lock();
+    vault.unlock_profile(&id, &["pw".to_string()]).unwrap();
+    assert!(vault.is_unlocked());
+}
+
+#[test]
+fn profile_requires_at_least_one_password_factor() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("vault.bin");
+    let mut vault = Vault::create(&path, "master").unwrap();
+
+    assert!(matches!(
+        vault.create_profile_with_factors(
+            "dummy-only".into(),
+            "dummy".into(),
+            String::new(),
+            &[FactorKind::Bluetooth, FactorKind::Fingerprint],
+            &[],
+        ),
+        Err(VaultError::NoFunctionalFactor)
+    ));
+    assert!(matches!(
+        vault.create_profile_with_factors(
+            "missing-password".into(),
+            "missing".into(),
+            String::new(),
+            &[FactorKind::Password, FactorKind::Bluetooth],
+            &[],
+        ),
+        Err(VaultError::FactorCount)
+    ));
+    assert!(matches!(
+        vault.create_profile_with_factors("empty".into(), "empty".into(), String::new(), &[], &[]),
+        Err(VaultError::FactorCount)
+    ));
+    assert!(vault.list_profiles().is_empty());
+}
+
+#[test]
+fn dummy_factors_do_not_weaken_password_protection() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("vault.bin");
+    let mut vault = Vault::create(&path, "master").unwrap();
+    let id = vault
+        .create_profile_with_factors(
+            "laptop".into(),
+            "laptop".into(),
+            String::new(),
+            &[FactorKind::Password, FactorKind::Bluetooth],
+            &["pw".to_string()],
+        )
+        .unwrap();
+
+    vault.lock();
+    assert!(vault.unlock_profile(&id, &["wrong".to_string()]).is_err());
+    assert!(!vault.is_unlocked());
+    // Dummy factors do not consume credentials.
+    assert!(vault
+        .unlock_profile(&id, &["pw".to_string(), "extra".to_string()])
+        .is_err());
+    assert!(!vault.is_unlocked());
+
+    vault.unlock_profile(&id, &["pw".to_string()]).unwrap();
+    assert!(vault.is_unlocked());
+}
+
+#[test]
+fn changing_password_preserves_dummy_factors() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("vault.bin");
+    let mut vault = Vault::create(&path, "master").unwrap();
+    let id = vault
+        .create_profile_with_factors(
+            "change".into(),
+            "change".into(),
+            String::new(),
+            &[FactorKind::Password, FactorKind::Bluetooth],
+            &["old".to_string()],
+        )
+        .unwrap();
+
+    vault.change_profile_password(&id, "old", "new").unwrap();
+    let profiles = vault.list_profiles();
+    let profile = profiles.iter().find(|profile| profile.id == id).unwrap();
+    assert_eq!(
+        profile
+            .factors
+            .iter()
+            .map(|factor| factor.kind)
+            .collect::<Vec<_>>(),
+        vec![FactorKind::Password, FactorKind::Bluetooth]
+    );
+
+    vault.lock();
+    assert!(vault.unlock_profile(&id, &["old".to_string()]).is_err());
+    vault.unlock_profile(&id, &["new".to_string()]).unwrap();
+}
+
+#[test]
+fn mixed_factors_survive_reload() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("vault.bin");
+    let id = {
+        let mut vault = Vault::create(&path, "master").unwrap();
+        vault
+            .create_profile_with_factors(
+                "reload".into(),
+                "reload".into(),
+                String::new(),
+                &[FactorKind::Password, FactorKind::Fingerprint],
+                &["pw".to_string()],
+            )
+            .unwrap()
+    };
+
+    let mut vault = Vault::load(&path).unwrap();
+    let profiles = vault.list_profiles();
+    let profile = profiles.iter().find(|profile| profile.id == id).unwrap();
+    assert_eq!(
+        profile
+            .factors
+            .iter()
+            .map(|factor| factor.kind)
+            .collect::<Vec<_>>(),
+        vec![FactorKind::Password, FactorKind::Fingerprint]
+    );
+    assert!(profile.factors[0].functional);
+    assert!(!profile.factors[1].functional);
+
+    vault.unlock_profile(&id, &["pw".to_string()]).unwrap();
+}
+
+#[test]
+fn legacy_v3_profiles_are_migrated_to_factor_entities() {
+    use secretd::auth::master;
+    use secretd::auth::profile::Profile;
+    use secretd::crypto::{self, kdf, key_wrapping, key_wrapping::WrappedKey, Key};
+    use secretd::vault::format::{EncryptedEntry, MAGIC};
+    use serde::Serialize;
+
+    #[derive(Serialize)]
+    struct V3FactorProtection {
+        provider: FactorKind,
+        salt: Vec<u8>,
+        kdf: kdf::KdfParams,
+        wrapped_share: WrappedKey,
+    }
+
+    #[derive(Serialize)]
+    struct V3Profile {
+        id: String,
+        identifier: String,
+        name: String,
+        description: String,
+        enabled: bool,
+        factors: Vec<V3FactorProtection>,
+        wrapped_imk: WrappedKey,
+        format_version: u16,
+    }
+
+    #[derive(Serialize)]
+    struct V3VaultFile {
+        magic: [u8; 8],
+        format_version: u16,
+        vault_id: [u8; 16],
+        master: master::MasterWrapper,
+        wrapped_vek: WrappedKey,
+        profiles: Vec<V3Profile>,
+        entries: Vec<EncryptedEntry>,
+    }
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("vault.bin");
+    let vault_id = crypto::random_bytes::<16>();
+    let imk = Key::generate();
+    let vek = Key::generate();
+    let master = master::create("master", &vault_id, &imk).unwrap();
+    let vek_kek = kdf::hkdf_sha256(imk.as_bytes(), &[], b"secretd/vek-kek").unwrap();
+    let wrapped_vek = key_wrapping::wrap(&vek_kek, &vek, &crypto::aad_vek(&vault_id)).unwrap();
+
+    let created = Profile::create_password_factors(
+        "v3-profile-id".into(),
+        "laptop".into(),
+        "laptop".into(),
+        String::new(),
+        &vault_id,
+        &imk,
+        &["pw".to_string()],
+    )
+    .unwrap();
+    let profile = V3Profile {
+        id: created.id.clone(),
+        identifier: created.identifier.clone(),
+        name: created.name.clone(),
+        description: created.description.clone(),
+        enabled: created.enabled,
+        factors: created
+            .factors
+            .iter()
+            .map(|factor| {
+                let protection = factor.protection.as_ref().unwrap();
+                V3FactorProtection {
+                    provider: factor.kind,
+                    salt: protection.salt.clone(),
+                    kdf: protection.kdf.clone(),
+                    wrapped_share: protection.wrapped_share.clone(),
+                }
+            })
+            .collect(),
+        wrapped_imk: created.wrapped_imk.clone(),
+        format_version: 3,
+    };
+    let file = V3VaultFile {
+        magic: MAGIC,
+        format_version: 3,
+        vault_id,
+        master,
+        wrapped_vek,
+        profiles: vec![profile],
+        entries: Vec::new(),
+    };
+    fs::write(&path, bincode::serialize(&file).unwrap()).unwrap();
+
+    let mut vault = Vault::load(&path).unwrap();
+    let profiles = vault.list_profiles();
+    assert_eq!(profiles.len(), 1);
+    assert_eq!(profiles[0].identifier, "laptop");
+    assert_eq!(profiles[0].factors.len(), 1);
+    assert_eq!(profiles[0].factors[0].kind, FactorKind::Password);
+    assert!(profiles[0].factors[0].functional);
+    vault
+        .unlock_profile("v3-profile-id", &["pw".to_string()])
+        .unwrap();
+
+    vault.save().unwrap();
+    drop(vault);
+    let mut reloaded = Vault::load(&path).unwrap();
+    reloaded
+        .unlock_profile("v3-profile-id", &["pw".to_string()])
         .unwrap();
 }

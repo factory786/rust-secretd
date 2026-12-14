@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use clap::{Args, Parser, Subcommand};
 use zeroize::Zeroizing;
 
-use crate::auth::profile::ProfileSummary;
+use crate::auth::profile::{FactorKind, ProfileSummary};
 use crate::crypto::random_bytes;
 use crate::ipc::client;
 use crate::ipc::protocol::{Command, Request, ResponseData, StatusInfo, UnlockMethod};
@@ -229,9 +229,31 @@ pub struct ProfileAddArgs {
     pub name: String,
     #[arg(long, default_value = "")]
     pub description: String,
-    /// Number of password factors; all are required to unlock (AND).
-    #[arg(long, default_value_t = 1)]
-    pub factors: usize,
+    /// Authentication factor type; repeat for multiple factors.
+    #[arg(long = "factor", value_enum)]
+    pub factor: Vec<FactorKindArg>,
+    /// Number of password factors (shorthand for repeated --factor password).
+    #[arg(long)]
+    pub factors: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+pub enum FactorKindArg {
+    Password,
+    Bluetooth,
+    Fido,
+    Fingerprint,
+}
+
+impl From<FactorKindArg> for FactorKind {
+    fn from(value: FactorKindArg) -> Self {
+        match value {
+            FactorKindArg::Password => FactorKind::Password,
+            FactorKindArg::Bluetooth => FactorKind::Bluetooth,
+            FactorKindArg::Fido => FactorKind::Fido,
+            FactorKindArg::Fingerprint => FactorKind::Fingerprint,
+        }
+    }
 }
 
 #[derive(Args)]
@@ -400,15 +422,23 @@ async fn resolve_profile(
         (Some(id), None) => profiles
             .iter()
             .find(|profile| profile.id == id)
-            .map(|profile| (profile.id.clone(), profile.factors))
+            .map(|profile| (profile.id.clone(), functional_factor_count(profile)))
             .ok_or_else(|| format!("profile '{id}' not found")),
         (None, Some(identifier)) => profiles
             .iter()
             .find(|profile| profile.identifier == identifier)
-            .map(|profile| (profile.id.clone(), profile.factors))
+            .map(|profile| (profile.id.clone(), functional_factor_count(profile)))
             .ok_or_else(|| format!("profile '{identifier}' not found")),
         _ => Err("no profile selected".into()),
     }
+}
+
+fn functional_factor_count(profile: &ProfileSummary) -> usize {
+    profile
+        .factors
+        .iter()
+        .filter(|factor| factor.functional)
+        .count()
 }
 
 async fn cmd_unlock(args: UnlockArgs) -> Result<(), String> {
@@ -637,13 +667,27 @@ async fn cmd_profile(command: ProfileCmd) -> Result<(), String> {
     match command {
         ProfileCmd::Add(args) => {
             let socket = resolve_socket(args.socket);
-            let factors = args.factors.max(1);
-            let mut passwords = Vec::with_capacity(factors);
-            for index in 0..factors {
-                let prompt = if factors == 1 {
+            let kinds = if args.factor.is_empty() {
+                vec![FactorKind::Password; args.factors.unwrap_or(1).max(1)]
+            } else {
+                if args.factors.is_some() {
+                    return Err("provide either --factor or --factors, not both".into());
+                }
+                args.factor
+                    .into_iter()
+                    .map(FactorKind::from)
+                    .collect::<Vec<_>>()
+            };
+            let password_count = kinds.iter().filter(|kind| kind.is_functional()).count();
+            if password_count == 0 {
+                return Err("at least one password factor is required".into());
+            }
+            let mut passwords = Vec::with_capacity(password_count);
+            for index in 0..password_count {
+                let prompt = if password_count == 1 {
                     "New profile password: ".to_string()
                 } else {
-                    format!("Password for factor {}: ", index + 1)
+                    format!("Password for password factor {}: ", index + 1)
                 };
                 let password = prompt_secret(&prompt)?;
                 let confirm = prompt_secret("Confirm password: ")?;
@@ -661,6 +705,7 @@ async fn cmd_profile(command: ProfileCmd) -> Result<(), String> {
                     identifier: args.identifier,
                     name: args.name,
                     description: args.description,
+                    factors: kinds,
                     passwords,
                 },
             )
@@ -806,8 +851,20 @@ fn print_entries(entries: &[EntrySummary]) {
 
 fn print_profiles(profiles: &[ProfileSummary]) {
     for profile in profiles {
+        let factors = profile
+            .factors
+            .iter()
+            .map(|factor| {
+                if factor.functional {
+                    factor.kind.to_string()
+                } else {
+                    format!("{}(dummy)", factor.kind)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",");
         println!(
-            "{}\t{}\t{}\t{}\tfactor(s)={}",
+            "{}\t{}\t{}\t{}\tfactors={}",
             profile.id,
             profile.identifier,
             if profile.enabled {
@@ -816,7 +873,7 @@ fn print_profiles(profiles: &[ProfileSummary]) {
                 "disabled"
             },
             profile.name,
-            profile.factors
+            factors
         );
     }
 }

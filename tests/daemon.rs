@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::time::Duration;
 
+use secretd::auth::profile::FactorKind;
 use secretd::ipc::client;
 use secretd::ipc::protocol::{Command, ProtocolError, Request, ResponseData, UnlockMethod};
 use secretd::vault::entry::EntryInput;
@@ -120,6 +121,7 @@ async fn daemon_end_to_end() {
             identifier: "laptop".into(),
             name: "laptop".into(),
             description: String::new(),
+            factors: vec![FactorKind::Password, FactorKind::Bluetooth],
             passwords: vec!["profile-pw".into()],
         },
     )
@@ -130,11 +132,33 @@ async fn daemon_end_to_end() {
         _ => panic!("expected profile id"),
     };
 
+    // A profile without a functional factor is rejected by the daemon.
+    match send(
+        &socket_path,
+        Command::ProfileAdd {
+            identifier: "dummy-only".into(),
+            name: "dummy".into(),
+            description: String::new(),
+            factors: vec![FactorKind::Bluetooth, FactorKind::Fingerprint],
+            passwords: Vec::new(),
+        },
+    )
+    .await
+    {
+        Err(error) => assert_eq!(error, ProtocolError::NoFunctionalFactor),
+        Ok(_) => panic!("expected the daemon to reject a dummy-only profile"),
+    }
+
     match send(&socket_path, Command::ProfileList).await.unwrap() {
         ResponseData::Profiles(list) => {
             assert_eq!(list.len(), 1);
             assert_eq!(list[0].id, profile_id);
             assert_eq!(list[0].identifier, "laptop");
+            assert_eq!(list[0].factors.len(), 2);
+            assert_eq!(list[0].factors[0].kind, FactorKind::Password);
+            assert!(list[0].factors[0].functional);
+            assert_eq!(list[0].factors[1].kind, FactorKind::Bluetooth);
+            assert!(!list[0].factors[1].functional);
         }
         _ => panic!("expected profiles"),
     }

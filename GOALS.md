@@ -46,7 +46,7 @@ manually.
 | Foundation and architecture | 3 | 0 | 0 |
 | Cryptography and key hierarchy | 7 | 0 | 1 |
 | Vault and persistence | 7 | 0 | 2 |
-| Authentication and profiles | 9 | 0 | 1 |
+| Authentication and profiles | 10 | 0 | 1 |
 | Daemon and session | 5 | 0 | 1 |
 | IPC and CLI | 5 | 1 | 1 |
 | Testing and security validation | 4 | 1 | 3 |
@@ -252,7 +252,7 @@ Generate IMK and VEK randomly; never derive them directly from passwords.
 ### G23 — Independent password profiles recovering the same IMK ✅
 Every profile wraps the same IMK with its own salt, parameters, nonce, and tag.
 
-**Implementation:** `Profile::create_password_factors` generates a fresh random `profile_kek` and wraps the same IMK; each profile stores its own salt, KDF parameters, wrapped share, and wrapped IMK (`src/auth/profile.rs`). `Vault::unlock_profile` unlocks through one profile independently.
+**Implementation:** `Profile::create_with_factors` generates a fresh random `profile_kek` and wraps the same IMK; each profile stores its own salt, KDF parameters, wrapped share, and wrapped IMK (`src/auth/profile.rs`). `Vault::unlock_profile` unlocks through one profile independently.
 **Tests:** `tests/vault.rs::profiles_recover_same_imk_independently`, `wrong_profile_password_fails`.
 **Commit:** `73ceae3` (core implementation).
 
@@ -260,14 +260,14 @@ Every profile wraps the same IMK with its own salt, parameters, nonce, and tag.
 Multiple factors within a profile require all factors; any enabled profile can
 unlock.
 
-**Implementation:** `Profile::create_password_factors` splits `profile_kek` into one share per factor; `Profile::unlock` requires `credentials.len() == factors.len()`, unwraps every share, and combines them (AND). `Vault::unlock_profile` and `Command::Unlock` select one profile (OR).
-**Tests:** `tests/vault.rs::multi_factor_profile_requires_all_passwords`.
+**Implementation:** `Profile::create_with_factors` splits `profile_kek` into one share per functional password factor; `Profile::unlock` requires one credential per functional factor, unwraps every share, and combines them (AND), while dummy factors are skipped. `Vault::unlock_profile` and `Command::Unlock` select one profile (OR).
+**Tests:** `tests/vault.rs::multi_factor_profile_requires_all_passwords`, `typed_factors_create_and_unlock`.
 **Commit:** `73ceae3` (core implementation).
 
 ### G25 — Profile lifecycle ✅
 Add, change password, delete, enable, disable, and revoke profiles.
 
-**Implementation:** `Vault::{create_password_profile, create_password_profile_factors, change_profile_password, delete_profile, set_profile_enabled, list_profiles}` in `src/vault/store.rs`; helpers in `src/auth/manager.rs`; CLI `profile add|change-password|delete|enable|disable|list` in `src/cli/commands.rs`.
+**Implementation:** `Vault::{create_password_profile, create_password_profile_factors, create_profile_with_factors, change_profile_password, delete_profile, set_profile_enabled, list_profiles}` in `src/vault/store.rs`; helpers in `src/auth/manager.rs`; CLI `profile add|change-password|delete|enable|disable|list` in `src/cli/commands.rs`.
 **Tests:** `tests/vault.rs::changing_profile_password_keeps_entries_readable`, `disabled_profile_cannot_unlock`, `profiles_recover_same_imk_independently`.
 **Commit:** `73ceae3` (core implementation).
 
@@ -282,9 +282,9 @@ Refuse to delete the final usable recovery mechanism.
 Persist profiles in the encrypted vault container; never store plaintext
 passwords.
 
-**Implementation:** `VaultFile.profiles: Vec<Profile>` in `src/vault/format.rs`; `Profile` stores `id`, `identifier`, `name`, `description`, `enabled`, `factors`, `wrapped_imk`, and `format_version` — only salts, KDF parameters, wrapped shares, and wrapped keys, never plaintext passwords (`src/auth/profile.rs`).
+**Implementation:** `VaultFile.profiles: Vec<Profile>` in `src/vault/format.rs`; `Profile` stores `id`, `identifier`, `name`, `description`, `enabled`, typed `factors`, `wrapped_imk`, and `format_version` — only salts, KDF parameters, wrapped shares, and wrapped keys, never plaintext passwords (`src/auth/profile.rs`).
 **Tests:** `tests/vault.rs::vault_file_does_not_contain_plaintext`.
-**Commit:** `73ceae3` (core implementation; `identifier` added by G52).
+**Commit:** `73ceae3` (core implementation; `identifier` added by G52 and typed factors by G53).
 
 ### G52 — User-supplied profile identifiers ✅
 Profiles carry a user-supplied identifier that is unique within the vault and
@@ -313,9 +313,34 @@ commands in `tests/daemon.rs::daemon_end_to_end`.
 **Commit:** `a850ddb` (feature branch `feature/G52-profile-identifier`).
 **References:** `REQUIREMENTS.md` §6, `DESIGN.md` §5.1, §5.2, §6.1.
 
+### G53 — Typed factor entities ✅
+Profiles declare an ordered list of typed factors. Password factors are
+functional; Bluetooth, FIDO and fingerprint factors are persisted as dummy
+descriptors and never authenticate.
+
+**Implementation:** `FactorKind { Password, Bluetooth, Fido, Fingerprint }`,
+`Factor { kind, protection: Option<FactorProtection> }`, and `FactorSummary` in
+`src/auth/profile.rs`; `Profile::create_with_factors` splits the profile KEK
+only across functional password factors and skips dummy factors during
+`unlock`; `ProfileSummary.factors` reports each kind and functional flag.
+`Vault::create_profile_with_factors` validates that at least one password
+factor exists and that one password is supplied per password factor. The
+container format is bumped to version 4; v3 factors migrate to typed password
+factors and v1/v2 factors migrate through the existing profile migration.
+**Tests:** `tests/vault.rs::typed_factors_create_and_unlock`,
+`profile_requires_at_least_one_password_factor`,
+`dummy_factors_do_not_weaken_password_protection`,
+`mixed_factors_survive_reload`,
+`legacy_v3_profiles_are_migrated_to_factor_entities`, and daemon typed factor
+coverage in `tests/daemon.rs::daemon_end_to_end`.
+**Commit:** _pending_.
+**References:** `REQUIREMENTS.md` §5, §6, `DESIGN.md` §5.1, §5.2, §6.1.
+
 ### G28 — Additional authentication providers ⬜
 Fingerprint, Bluetooth, hardware, FIDO2, and TPM providers behind the
-`AuthProvider` trait. Only the password provider is implemented.
+`AuthProvider` trait. Only the password provider is implemented. The
+Bluetooth, FIDO and fingerprint factor types exist as dummy descriptors (G53);
+they are not functional providers.
 **Remaining:** implement and test each provider; do not report a provider as
 implemented until it is tested.
 **References:** `src/auth/providers/mod.rs`, `DESIGN.md` §4.6–§4.8.

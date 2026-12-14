@@ -307,12 +307,17 @@ fn handle_command(
             identifier,
             name,
             description,
+            factors,
             passwords,
         } => {
             let mut passwords = passwords;
-            let result =
-                st.vault
-                    .create_password_profile_factors(identifier, name, description, &passwords);
+            let result = st.vault.create_profile_with_factors(
+                identifier,
+                name,
+                description,
+                &factors,
+                &passwords,
+            );
             for password in passwords.iter_mut() {
                 password.zeroize();
             }
@@ -428,6 +433,8 @@ fn map_vault_error(error: &VaultError) -> ProtocolError {
         VaultError::InvalidIdentifier => ProtocolError::InvalidIdentifier,
         VaultError::ProfileIdentifierExists => ProtocolError::ProfileIdentifierExists,
         VaultError::InvalidProfileIdentifier => ProtocolError::InvalidProfileIdentifier,
+        VaultError::NoFunctionalFactor => ProtocolError::NoFunctionalFactor,
+        VaultError::FactorCount => ProtocolError::FactorCount,
         VaultError::ProfileNotFound => ProtocolError::ProfileNotFound,
         VaultError::LastRecovery => ProtocolError::LastRecovery,
         VaultError::Corrupt | VaultError::UnsupportedVersion => ProtocolError::VaultCorrupt,

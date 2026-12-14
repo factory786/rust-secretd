@@ -121,12 +121,43 @@ Authentication logic:
 - Profile configuration shall support adding and removing authentication methods.
 - Profiles shall be dynamically added, edited, enabled, disabled and deleted during a daemon session.
 
+### Factor Entity
+
+Each profile shall declare an ordered list of authentication factors. Every
+factor shall have a type:
+
+- `password`
+- `bluetooth`
+- `fido`
+- `fingerprint`
+
+Only the password factor is functional in the initial implementation. The
+`bluetooth`, `fido` and `fingerprint` types are accepted and persisted as dummy
+descriptors: they carry no cryptographic material, do not authenticate, and
+cannot unlock a profile. They exist so profiles can be configured with their
+intended final shape and so the persistent model can evolve without another
+layout change.
+
+Factor rules:
+
+1. A profile shall contain at least one functional (password) factor.
+2. All functional factors within a profile shall be required (AND).
+3. Dummy factors shall be ignored during unlock and shall never be treated as
+   authentication.
+4. Adding dummy factors shall not weaken the wrapped IMK or reduce the number
+   of password factors required.
+5. The daemon and CLI shall label dummy factors as non-functional; they shall
+   not be reported as implemented authentication methods.
+6. A profile containing only dummy factors shall be rejected.
+
 Examples:
 
 - Profile 1: Password 1.
-- Profile 2: Password 2 AND Fingerprint 2.
-- Profile 3: Fingerprint 1.
-- Profile 4: Password 3 AND Bluetooth proximity.
+- Profile 2: Password 2 AND Fingerprint 2 (fingerprint is dummy today; only
+  the passwords are enforced).
+- Profile 3: Fingerprint 1 (rejected initially because no functional factor).
+- Profile 4: Password 3 AND Bluetooth proximity (Bluetooth is dummy today;
+  only the passwords are enforced).
 
 Successful authentication through any enabled profile shall permit recovery of the IMK and subsequent vault unlocking.
 
@@ -160,11 +191,15 @@ Persistent profile records shall contain:
 
 - System-generated internal profile id.
 - User-supplied profile identifier and description.
-- Authentication method types.
+- Authentication method types and their functional status.
 - Authentication method configuration.
 - KDF parameters and salts where applicable.
 - Encrypted IMK or equivalent wrapped key material.
 - Required cryptographic metadata.
+
+Each persisted factor shall record its type. Functional factors shall also
+record their protection material; dummy factors shall record only their type
+and shall have no salt, KDF parameters, or wrapped share.
 
 Each profile shall carry a user-supplied identifier in addition to the
 system-generated internal profile id. The identifier shall:

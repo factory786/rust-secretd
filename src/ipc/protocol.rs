@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::auth::profile::ProfileSummary;
+use crate::auth::profile::{FactorKind, ProfileSummary};
 use crate::vault::entry::{EntryFilter, EntryInput, EntrySummary, EntryView};
 
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
@@ -37,6 +37,7 @@ pub enum Command {
         identifier: String,
         name: String,
         description: String,
+        factors: Vec<FactorKind>,
         passwords: Vec<String>,
     },
     ProfileChangePassword {
@@ -146,6 +147,8 @@ pub enum ProtocolError {
     InvalidIdentifier,
     ProfileIdentifierExists,
     InvalidProfileIdentifier,
+    NoFunctionalFactor,
+    FactorCount,
     ProfileNotFound,
     LastRecovery,
     InvalidRequest(String),
@@ -170,6 +173,10 @@ impl std::fmt::Display for ProtocolError {
                 write!(f, "profile identifier already exists")
             }
             ProtocolError::InvalidProfileIdentifier => write!(f, "invalid profile identifier"),
+            ProtocolError::NoFunctionalFactor => {
+                write!(f, "profile requires at least one password factor")
+            }
+            ProtocolError::FactorCount => write!(f, "authentication factor count mismatch"),
             ProtocolError::ProfileNotFound => write!(f, "profile not found"),
             ProtocolError::LastRecovery => {
                 write!(f, "refusing to remove the final recovery mechanism")

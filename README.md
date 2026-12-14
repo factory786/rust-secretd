@@ -25,9 +25,9 @@ The central design idea is:
 - **Layered key hierarchy** — MASTERKEYS → Master KEK → INTERNALMASTERKEY (IMK)
   → Vault Encryption Key (VEK) → encrypted entries.
 - **Independent authentication profiles** — every enabled profile can recover
-  the same IMK using OR logic; multiple factors within one profile use AND
-  logic. Profiles also carry a user-supplied unique identifier for exact
-  lookup during unlock and management.
+  the same IMK using OR logic; multiple functional factors within one profile
+  use AND logic. Profiles also carry a user-supplied unique identifier for
+  exact lookup during unlock and management.
 - **Master-key recovery** — MASTERKEYS remain an independent recovery path.
 - **Session lifecycle** — explicit lock/unlock, inactivity auto-lock, session
   TTL, and authentication retry limiting.
@@ -116,7 +116,8 @@ secretd entry get --identifier work-mail          # prints only the secret to st
 secretd entry list
 secretd entry search --identifier work-mail
 secretd entry search --key env --value production
-secretd profile add --identifier laptop --name laptop --factors 1
+secretd profile add --identifier laptop --name laptop --factor password
+secretd profile add --identifier phone --name phone --factor password --factor bluetooth
 secretd profile list
 secretd lock
 secretd unlock --profile-identifier laptop
@@ -128,6 +129,12 @@ deletion can locate an entry either by its system id (printed by `entry
 add`/`entry list`) or by `--identifier`. Search accepts a free-text query plus
 optional `--identifier`, `--key` and `--value` filters. Profiles can likewise be
 managed and unlocked by `--identifier` or by their system id.
+
+Profiles declare typed factors with repeatable `--factor` flags. Supported
+types are `password`, `bluetooth`, `fido` and `fingerprint`. Only `password`
+factors are functional today; the others are stored as clearly marked dummy
+factors and never authenticate. A profile must include at least one `password`
+factor. The legacy `--factors N` shorthand creates `N` password factors.
 
 Passwords are read from a terminal without echo and are never accepted as
 command-line arguments. `entry get` writes only the requested value to stdout;

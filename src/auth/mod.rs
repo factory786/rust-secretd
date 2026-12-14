@@ -3,7 +3,9 @@ pub mod master;
 pub mod profile;
 pub mod providers;
 
-pub use profile::{Profile, ProviderKind};
+pub use profile::{
+    Factor, FactorKind, FactorProtection, FactorSummary, Profile, ProfileInput, ProfileSummary,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {
@@ -15,6 +17,8 @@ pub enum AuthError {
     NotFound,
     #[error("authentication factor count mismatch")]
     FactorCount,
+    #[error("profile requires at least one functional password factor")]
+    NoFunctionalFactor,
     #[error("unsupported operation: {0}")]
     Unsupported(String),
     #[error("unsupported format version")]

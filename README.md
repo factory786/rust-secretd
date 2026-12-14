@@ -1,274 +1,107 @@
-# Secure Password Manager Daemon — Requirements
-
-> **Implementation status:** This document describes the target requirements.
-> The core design is implemented; see the status section below and
-> [`MIGRATION.md`](MIGRATION.md) for the phase plan and remaining work.
-
-## Implementation status
-
-The core design is implemented and tested:
-
-- Versioned encrypted vault with atomic persistence and backup/restore.
-- MASTERKEYS (Argon2id → Master KEK → IMK → VEK → entries, XChaCha20-Poly1305).
-- Independent password authentication profiles; single-factor and multi-factor
-  AND profiles; OR across profiles; profile enable/disable/delete/password change.
-- Daemon over a permission-restricted Unix socket with peer-credential checks,
-  length-prefixed framing, inactivity auto-lock and retry limiting.
-- CLI for `init`, `server start|stop|status`, `unlock`, `lock`, `vault`,
-  `entry`, and `profile`.
-
-Planned but not yet implemented: fingerprint, Bluetooth, hardware, FIDO2 and
-TPM providers; memory locking (`mlock`); encrypted on-disk search index. See
-`MIGRATION.md` for the phase plan and remaining work.
-
-## 1. Objective
-
-Develop a secure, reusable password and secret management daemon in Rust.
-
-The daemon shall maintain an encrypted vault containing password entries and arbitrary key-value attributes.
-
-The primary objective is to require strong, multi-factor MASTERKEYS only for initial vault initialization or recovery, while supporting multiple convenient, independently configurable authentication profiles for subsequent session locking and unlocking.
-
-## 2. Key Management Architecture
-
-Implement a hierarchical cryptographic key management system using randomly generated internal keys.
-
-The key hierarchy shall include:
-
-- **MASTERKEYS:** User-provided primary authentication factors used for initial vault access and recovery.
-- **Master KEK:** Derived from MASTERKEYS using appropriate KDFs.
-- **INTERNALMASTERKEY (IMK):** Randomly generated internal master key.
-- **VEK:** Randomly generated Vault Encryption Key used to encrypt vault contents.
-- **Additional KEKs/DEKs:** As required for independent key wrapping and entry encryption.
-
-Requirements:
-
-1. MASTERKEYS shall initially unlock the IMK.
-2. IMK shall protect the VEK.
-3. VEK shall encrypt and decrypt vault entries.
-4. Keys shall be independently generated and appropriately derived.
-5. Changing authentication methods or passwords shall not require re-encrypting vault entries.
-6. Key rotation and rewrapping shall be supported.
-7. All cryptographic operations shall use authenticated encryption.
-
-## 3. Vault Management
-
-The daemon shall support:
-
-- Create and initialize vault.
-- Load and unlock vault.
-- Lock vault.
-- Save and persist vault.
-- Add entries.
-- Delete entries.
-- Edit entries.
-- Retrieve entries.
-- Search entries.
-- Store arbitrary associated key-value attributes.
-
-Vault persistence shall use an encrypted file format with versioning, integrity protection and atomic updates.
-
-Support encrypted backup and restoration.
-
-## 4. Daemon Session Management
-
-A single daemon instance shall manage the vault throughout its lifetime.
-
-On initialization:
-
-1. Load the encrypted vault.
-2. Authenticate using MASTERKEYS.
-3. Recover/unlock IMK.
-4. Unlock VEK.
-5. Make vault operations available.
-
-The daemon shall support temporary locking and unlocking without requiring MASTERKEYS again, using configured session authentication profiles.
-
-## 5. Session Authentication Profiles
-
-Support dynamically configurable authentication profiles.
-
-Each profile shall independently provide a mechanism for recovering/unwrapping IMK.
-
-Profiles shall support:
-
-- Password authentication.
-- Fingerprint authentication.
-- Bluetooth device proximity authentication.
-- Hardware-backed authentication.
-- Additional pluggable authentication methods.
-
-Authentication logic:
-
-- Multiple profiles shall operate using OR logic.
-- Multiple methods within an individual profile shall operate using AND logic by default.
-- Profile configuration shall support adding and removing authentication methods.
-- Profiles shall be dynamically added, edited, enabled, disabled and deleted during a daemon session.
-
-Examples:
-
-- Profile 1: Password 1.
-- Profile 2: Password 2 AND Fingerprint 2.
-- Profile 3: Fingerprint 1.
-- Profile 4: Password 3 AND Bluetooth proximity.
-
-Successful authentication through any enabled profile shall permit recovery of the IMK and subsequent vault unlocking.
-
-Biometric authentication shall use an appropriate OS or hardware-backed authentication mechanism. Raw biometric data shall never be used directly as an encryption key.
-
-Bluetooth authentication shall require cryptographic device authentication and challenge-response rather than proximity detection alone.
-
-
-### Independent Profile Key Wrapping
-
-1. Every authentication profile shall independently protect the same INTERNALMASTERKEY (IMK) using its own independently generated or derived Key Encryption Key (KEK).
-
-2. Each profile shall maintain separate cryptographic wrapping material, including its own salt, KDF parameters, nonce and authentication tag as applicable.
-
-3. Successful authentication through any one enabled profile shall independently recover the original IMK without requiring authentication through other profiles.
-
-4. Adding, modifying, replacing, disabling or deleting one profile shall not affect the cryptographic validity or functionality of other profiles.
-
-5. Revoking a profile shall invalidate its wrapped IMK and associated authentication credentials without requiring re-encryption of the vault entries or modification of other profiles.
-
-6. MASTERKEYS shall remain an independent recovery mechanism capable of recovering the original IMK regardless of the state or availability of session profiles.
-
-7. All profiles shall recover exactly the same IMK. They shall not generate replacement IMKs during ordinary profile operations.
-
-
-## 6. Profile Persistence
-
-Support optional persistence of session authentication profiles.
-
-Profiles may be stored in the vault file or a separate encrypted profile file.
-
-Persistent profile records shall contain:
-
-- Profile identifier and description.
-- Authentication method types.
-- Authentication method configuration.
-- KDF parameters and salts where applicable.
-- Encrypted IMK or equivalent wrapped key material.
-- Required cryptographic metadata.
-
-Passwords shall never be persisted in plaintext.
-
-Password-based profiles shall persist only the necessary key-derivation parameters and encrypted key material.
-
-When a password is not available from the current session, the user shall be prompted to provide it during authentication.
-
-Hardware-backed profiles shall persist credential references and required wrapped key material, not raw biometric information.
-
-Profile persistence shall support:
-
-- Save and load.
-- Enable and disable.
-- Add and remove.
-- Modify and replace.
-- Revocation.
-
-## 7. Memory and Secret Protection
-
-All sensitive material shall receive strict memory protection.
-
-Requirements:
-
-1. Never persist plaintext passwords or master passwords.
-2. Minimize plaintext secret lifetime in memory.
-3. Use protected memory where practical.
-4. Zeroize password buffers immediately after KDF/authentication operations.
-5. Zeroize temporary keys and intermediate cryptographic buffers.
-6. Protect IMK and VEK while resident in memory.
-7. Zeroize decrypted entries after use or when no longer required.
-8. Prevent secrets from appearing in logs, error messages or debugging output.
-9. Disable core dumps and minimize process-memory exposure.
-10. Restrict swapping of sensitive memory where practical.
-
-Plaintext shall exist only transiently when cryptographic operations or authorized secret access require it.
-
-## 8. Locking and Expiration
-
-Support explicit locking and unlocking.
-
-Implement:
-
-- Vault lock.
-- Session lock.
-- Profile-based unlock.
-- Automatic inactivity locking.
-- Configurable session TTL.
-- Configurable authentication retry limits.
-- Immediate zeroization of usable vault keys when locked.
-
-Session profiles shall remain available for unlocking after session locking, without requiring MASTERKEYS again.
-
-The original MASTERKEYS shall always remain the ultimate recovery mechanism.
-
-## 9. Daemon Interface and Communication
-
-Implement a secure Unix domain socket interface.
-
-Support commands for:
-
-- Initialize.
-- Start daemon.
-- Stop daemon.
-- Unlock.
-- Lock.
-- Add entry.
-- Edit entry.
-- Delete entry.
-- Get entry.
-- Search entries.
-- Add profile.
-- Edit profile.
-- Delete profile.
-- List profiles.
-- Save and load vault.
-
-Use a versioned, validated IPC protocol with appropriate client authentication and socket permissions.
-
-## 10. Security and Reliability
-
-The implementation shall include:
-
-- Strong cryptographic randomness.
-- Memory zeroization.
-- Secure key derivation.
-- Authenticated encryption.
-- Authentication failure protection.
-- Profile revocation.
-- Atomic vault persistence.
-- Corruption detection.
-- Secure backup and restoration.
-- Cryptographic algorithm agility through versioned formats.
-- Automated security and cryptographic tests.
-
-## 11. Extensibility
-
-The architecture shall support additional authentication providers and key-management mechanisms without changing the vault encryption architecture.
-
-The design shall permit future integration with:
-
-- FIDO2/WebAuthn.
-- TPM.
-- Hardware security keys.
-- Linux PAM.
-- Biometric services.
-- Bluetooth authenticated devices.
-- Other secure authentication mechanisms.
-
-## 12. Usage and implementation notes
-
-Build and run:
+# secretd
+
+A secure, reusable password and secret management daemon written in Rust.
+
+`secretd` keeps an encrypted vault in memory while a daemon is unlocked and
+exposes authenticated operations to local clients over a Unix domain socket.
+Vault contents are protected by a stable internal key hierarchy, so everyday
+unlocking can use convenient session authentication profiles without ever
+re-encrypting the stored secrets.
+
+The central design idea is:
+
+> **One encrypted vault, one stable internal key hierarchy, multiple
+> independent authentication paths.**
+
+## Features
+
+- **Encrypted persistent vault** — versioned file format with authenticated
+  encryption, integrity protection, and atomic updates.
+- **Layered key hierarchy** — MASTERKEYS → Master KEK → INTERNALMASTERKEY (IMK)
+  → Vault Encryption Key (VEK) → encrypted entries.
+- **Independent authentication profiles** — every enabled profile can recover
+  the same IMK using OR logic; multiple factors within one profile use AND
+  logic.
+- **Master-key recovery** — MASTERKEYS remain an independent recovery path.
+- **Session lifecycle** — explicit lock/unlock, inactivity auto-lock, session
+  TTL, and authentication retry limiting.
+- **Secure IPC** — versioned, length-prefixed protocol over a
+  permission-restricted Unix socket with peer-credential verification.
+- **CLI management** — initialize, run/control the daemon, manage entries,
+  profiles, and vault persistence.
+- **Encrypted backup and restore**.
+
+## Architecture at a glance
+
+```text
+MASTERKEYS ──Argon2id──> Master KEK ──AEAD──> wrapped IMK
+                                              IMK ──AEAD──> wrapped VEK
+                                              VEK ──AEAD──> encrypted entries
+Each profile: profile KEK (factor-derived) ──AEAD──> wrapped IMK
+```
+
+The system is split into independent subsystems:
+
+| Subsystem | Responsibility |
+|---|---|
+| `crypto` | Key generation, KDFs, AEAD, key wrapping, secret sharing |
+| `vault` | Entries, encrypted container format, persistence |
+| `auth` | MASTERKEYS, profiles, authentication providers |
+| `daemon` | Process lifecycle, session state, locking |
+| `ipc` | Unix socket transport and versioned protocol |
+| `cli` | User-facing command interface |
+
+Cryptographic choices: Argon2id (m=19456 KiB, t=2, p=1), HKDF-SHA-256,
+XChaCha20-Poly1305, and n-of-n XOR secret sharing for multi-factor AND profiles.
+
+## Documentation
+
+| Document | Purpose |
+|---|---|
+| [`REQUIREMENTS.md`](REQUIREMENTS.md) | Authoritative product and system requirements |
+| [`DESIGN.md`](DESIGN.md) | Technical architecture and design specification |
+| [`GOALS.md`](GOALS.md) | Enumerated goals with achieved / remaining status |
+| [`MIGRATION.md`](MIGRATION.md) | Migration and phased implementation plan |
+| [`AGENTS.md`](AGENTS.md) | Development instructions and constraints |
+
+Read `GOALS.md` first when you need to know what is already implemented; it is
+the canonical record of achieved and future goals.
+
+## Requirements
+
+- Rust 1.85.1 or newer (2021 edition).
+- Linux / Unix. The daemon uses Unix domain sockets and, on Linux, applies
+  best-effort process hardening.
+
+## Build
 
 ```sh
 cargo build --release
+```
+
+Run the validation checks:
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test
+```
+
+## Quick start
+
+Initialize a vault protected by MASTERKEYS:
+
+```sh
 secretd init --vault ~/.local/share/secretd/vault.bin
+```
+
+Start the daemon in the foreground:
+
+```sh
 secretd server start --vault ~/.local/share/secretd/vault.bin
 ```
 
-In another terminal:
+In another terminal, unlock and use the vault:
 
 ```sh
 secretd unlock
@@ -281,14 +114,42 @@ secretd unlock --profile <PROFILE_ID>
 secretd server stop
 ```
 
-Default paths: socket `$XDG_RUNTIME_DIR/secretd.sock` (fallback
-`/tmp/secretd-<uid>.sock`); vault `$XDG_DATA_HOME/secretd/vault.bin` (fallback
-`$HOME/.local/share/secretd/vault.bin`). Passwords are read from a terminal
-without echo and are never accepted as command-line arguments. `get` writes
-only the requested value to stdout; status and diagnostics go to stderr.
+Passwords are read from a terminal without echo and are never accepted as
+command-line arguments. `entry get` writes only the requested value to stdout;
+status and diagnostics go to stderr.
 
-Known limitations: only password authentication is implemented; fingerprint,
-Bluetooth, hardware, FIDO2 and TPM providers are planned. Memory locking
-(`mlock`) is not applied; core dumps are disabled and keys are zeroized on
-lock. Search operates on decrypted in-memory entries while the vault is
-unlocked.
+## Default paths
+
+| Item | Default | Fallback |
+|---|---|---|
+| Socket | `$XDG_RUNTIME_DIR/secretd.sock` | `/tmp/secretd-<uid>.sock` |
+| Vault | `$XDG_DATA_HOME/secretd/vault.bin` | `$HOME/.local/share/secretd/vault.bin` |
+
+All commands accept `--socket` to override the socket path.
+
+## Security properties
+
+- Keys are generated from the operating-system CSPRNG; IMK and VEK are never
+  derived directly from passwords.
+- All cryptographic operations use authenticated encryption.
+- Passwords, keys, and decrypted secrets are never logged or exposed in error
+  messages.
+- Sensitive buffers are zeroized; usable vault keys are zeroized on lock.
+- Core dumps are disabled and the process is made non-dumpable on Linux.
+- The socket directory is created `0700`, the socket `0600`, and peer
+  credentials are verified.
+- Vault writes are atomic (temp file + fsync + rename + directory sync), and
+  tampered or corrupt vault data is rejected.
+
+## Known limitations
+
+- Only password authentication is implemented. Fingerprint, Bluetooth,
+  hardware, FIDO2, and TPM providers are planned behind the `AuthProvider`
+  trait.
+- Memory locking (`mlock`) is not applied; core dumps are disabled and keys are
+  zeroized on lock.
+- Search operates on decrypted in-memory entries while the vault is unlocked;
+  there is no encrypted on-disk search index.
+- There is no per-client authorization beyond peer UID verification.
+
+See [`GOALS.md`](GOALS.md) for the complete achieved and outstanding goal list.

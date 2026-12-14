@@ -32,13 +32,17 @@ Correctness, security and architectural consistency take precedence over impleme
 Before making any changes, read and understand the following project documents:
 
 1. `README.md` — Project overview, setup and usage.
-2. `DESIGN.md` — Authoritative technical architecture and design.
-3. `AGENTS.md` — Development instructions and constraints.
-4. `MIGRATION.md` — Migration and implementation sequencing plan. **This is the
+2. `REQUIREMENTS.md` — Authoritative product and system requirements.
+3. `DESIGN.md` — Authoritative technical architecture and design.
+4. `AGENTS.md` — Development instructions and constraints.
+5. `GOALS.md` — Canonical goal register and achieved/remaining status. **Read
+   this before studying the source tree to learn what is already implemented.**
+   All future goals must be recorded here.
+6. `MIGRATION.md` — Migration and implementation sequencing plan. **This is the
    starting point for extending the new requirements.** The earlier in-memory
    secret-cache prototype has been replaced; `MIGRATION.md` records what is
    implemented and what remains.
-5. `IMPLEMENTATION_PLAN.md` — Implementation phases and tasks, when available.
+7. `IMPLEMENTATION_PLAN.md` — Implementation phases and tasks, when available.
    Once present, it supersedes `MIGRATION.md` for task sequencing.
 
 If additional module-specific instructions exist in nested `AGENTS.md` files, follow those instructions for the relevant directories.
@@ -47,12 +51,13 @@ If additional module-specific instructions exist in nested `AGENTS.md` files, fo
 
 Use the following authority order:
 
-1. Explicitly approved project requirements.
+1. `REQUIREMENTS.md` and explicitly approved project requirements.
 2. `DESIGN.md` — Architectural decisions.
 3. `IMPLEMENTATION_PLAN.md` — Approved implementation sequence (or
    `MIGRATION.md` until it exists).
-4. `README.md` — Project description and usage.
-5. Source code — Current implementation.
+4. `GOALS.md` — Current goal status and future goal register.
+5. `README.md` — Project description and usage.
+6. Source code — Current implementation.
 
 Existing source code must not be assumed to represent the intended architecture.
 

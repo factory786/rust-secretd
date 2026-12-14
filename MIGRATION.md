@@ -3,7 +3,7 @@
 **Document type:** Migration and implementation sequencing plan
 **Project:** secretd
 **Supersedes:** the earlier in-memory secret-cache requirements
-**Authority:** `README.md`, `DESIGN.md`, `AGENTS.md` (in that order of detail;
+**Authority:** `REQUIREMENTS.md`, `DESIGN.md`, `AGENTS.md` (in that order of detail;
 see `AGENTS.md` §2 for the full authority order)
 
 > **Status (updated):** The migration has been executed for the core design.

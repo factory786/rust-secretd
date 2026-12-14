@@ -61,6 +61,7 @@ XChaCha20-Poly1305, and n-of-n XOR secret sharing for multi-factor AND profiles.
 | [`REQUIREMENTS.md`](REQUIREMENTS.md) | Authoritative product and system requirements |
 | [`DESIGN.md`](DESIGN.md) | Technical architecture and design specification |
 | [`GOALS.md`](GOALS.md) | Enumerated goals with achieved / remaining status |
+| [`WORKFLOW.md`](WORKFLOW.md) | Development workflow: docs first, branch, commit, push |
 | [`AGENTS.md`](AGENTS.md) | Development instructions and constraints |
 
 Read `GOALS.md` first when you need to know what is already implemented; it is

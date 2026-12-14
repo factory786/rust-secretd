@@ -34,10 +34,11 @@ Before making any changes, read and understand the following project documents:
 2. `REQUIREMENTS.md` — Authoritative product and system requirements.
 3. `DESIGN.md` — Authoritative technical architecture and design.
 4. `AGENTS.md` — Development instructions and constraints.
-5. `GOALS.md` — Canonical goal register and achieved/remaining status. **Read
+5. `WORKFLOW.md` — Canonical day-to-day development workflow.
+6. `GOALS.md` — Canonical goal register and achieved/remaining status. **Read
    this before studying the source tree to learn what is already implemented.**
    All future goals must be recorded here.
-6. `IMPLEMENTATION_PLAN.md` — Implementation phases and tasks, when available.
+7. `IMPLEMENTATION_PLAN.md` — Implementation phases and tasks, when available.
    Once present, it supersedes `GOALS.md` for task sequencing.
 
 If additional module-specific instructions exist in nested `AGENTS.md` files, follow those instructions for the relevant directories.
@@ -50,8 +51,9 @@ Use the following authority order:
 2. `DESIGN.md` — Architectural decisions.
 3. `IMPLEMENTATION_PLAN.md` — Approved implementation sequence.
 4. `GOALS.md` — Current goal status and future goal register.
-5. `README.md` — Project description and usage.
-6. Source code — Current implementation.
+5. `WORKFLOW.md` — Required development process.
+6. `README.md` — Project description and usage.
+7. Source code — Current implementation.
 
 Existing source code must not be assumed to represent the intended architecture.
 
@@ -255,11 +257,26 @@ Before introducing a new module:
 
 ## 7. Implementation Workflow
 
-Work incrementally.
+The canonical day-to-day workflow is defined in [`WORKFLOW.md`](WORKFLOW.md).
+Follow it for every feature request. In summary:
 
-Do not attempt to implement the entire project in one large change.
+1. **Document first.** Update `REQUIREMENTS.md` and `DESIGN.md`, and add the
+   new unfinished goal(s) to `GOALS.md`, before writing code.
+2. **Select** the relevant incomplete goal(s) from `GOALS.md`.
+3. **Branch** from `agent/master` using a descriptive name (for example
+   `feature/G28-fingerprint-provider`).
+4. **Implement** the goal(s) with tests.
+5. **Validate** with the checks below.
+6. **Update** `GOALS.md` status/implementation details and any affected docs.
+7. **Commit and push** the branch.
+8. **Merge** into `agent/master` only if authorized; otherwise ask the user to
+   review and merge.
 
-For every task:
+Do not implement a feature without first recording its requirement, design, and
+goal. Work incrementally; do not attempt to implement the entire project in one
+large change.
+
+Within the branch, for every task:
 
 ### Step 1 — Understand
 
@@ -488,6 +505,12 @@ Clearly distinguish:
 
 When operating autonomously:
 
+- Follow [`WORKFLOW.md`](WORKFLOW.md) for every feature request: record the
+  requirement, design, and unfinished goal before implementing.
+- Implement feature work on a branch created from `agent/master`, then commit
+  and push that branch.
+- Merge into `agent/master` only when explicitly authorized; otherwise ask the
+  user to review and merge.
 - Follow `IMPLEMENTATION_PLAN.md` in its defined sequence.
 - Work only on the assigned task unless explicitly authorized to expand scope.
 - Do not skip foundational phases.

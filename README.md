@@ -17,6 +17,11 @@ The central design idea is:
 
 - **Encrypted persistent vault** — versioned file format with authenticated
   encryption, integrity protection, and atomic updates.
+- **Entry identifiers and key-value attributes** — every entry carries a
+  user-supplied identifier that is unique in the vault and can locate the entry
+  exactly, plus arbitrary key-value attributes.
+- **Flexible search** — free-text search plus structured matching by identifier
+  and attribute key/value pairs, all over decrypted in-memory entries.
 - **Layered key hierarchy** — MASTERKEYS → Master KEK → INTERNALMASTERKEY (IMK)
   → Vault Encryption Key (VEK) → encrypted entries.
 - **Independent authentication profiles** — every enabled profile can recover
@@ -105,14 +110,21 @@ In another terminal, unlock and use the vault:
 
 ```sh
 secretd unlock
-secretd entry add --title mail --username alice
-secretd entry get <ID>            # prints only the secret to stdout
+secretd entry add --identifier work-mail --title mail --username alice
+secretd entry get --identifier work-mail          # prints only the secret to stdout
 secretd entry list
+secretd entry search --identifier work-mail
+secretd entry search --key env --value production
 secretd profile add --name laptop --factors 1
 secretd lock
 secretd unlock --profile <PROFILE_ID>
 secretd server stop
 ```
+
+Every entry requires a unique `--identifier`. Retrieval, edit and deletion can
+locate an entry either by its system id (printed by `entry add`/`entry list`) or
+by `--identifier`. Search accepts a free-text query plus optional `--identifier`,
+`--key` and `--value` filters.
 
 Passwords are read from a terminal without echo and are never accepted as
 command-line arguments. `entry get` writes only the requested value to stdout;

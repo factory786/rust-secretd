@@ -69,6 +69,19 @@ The daemon shall support:
 - Search entries.
 - Store arbitrary associated key-value attributes.
 
+Each entry shall carry a user-supplied identifier in addition to the
+system-generated internal entry id. The identifier shall:
+
+1. Be chosen by the user and stored with the entry.
+2. Be unique within the vault.
+3. Be usable to locate an entry exactly for retrieval, edit and deletion.
+4. Be searchable, together with entry key-value attributes, without exposing
+   plaintext metadata at rest.
+
+Search shall support free-text matching and structured matching by identifier
+and by key-value attribute pairs. All search shall run against decrypted
+in-memory entries while the vault is unlocked.
+
 Vault persistence shall use an encrypted file format with versioning, integrity protection and atomic updates.
 
 Support encrypted backup and restoration.

@@ -9,7 +9,7 @@ use crate::auth::profile::ProfileSummary;
 use crate::crypto::random_bytes;
 use crate::ipc::client;
 use crate::ipc::protocol::{Command, Request, ResponseData, StatusInfo, UnlockMethod};
-use crate::vault::entry::{EntryInput, EntrySummary};
+use crate::vault::entry::{EntryFilter, EntryInput, EntrySummary};
 use crate::vault::store::Vault;
 use crate::PROTOCOL_VERSION;
 
@@ -115,16 +115,8 @@ pub enum EntryCmd {
     Add(EntryAddArgs),
     Get(EntryGetArgs),
     Edit(EntryEditArgs),
-    Delete {
-        #[arg(long)]
-        socket: Option<PathBuf>,
-        id: String,
-    },
-    Search {
-        #[arg(long)]
-        socket: Option<PathBuf>,
-        query: String,
-    },
+    Delete(EntryDeleteArgs),
+    Search(EntrySearchArgs),
     List(SocketArgs),
 }
 
@@ -132,6 +124,9 @@ pub enum EntryCmd {
 pub struct EntryAddArgs {
     #[arg(long)]
     pub socket: Option<PathBuf>,
+    /// User-supplied identifier, unique within the vault.
+    #[arg(long)]
+    pub identifier: String,
     #[arg(long)]
     pub title: String,
     #[arg(long, default_value = "")]
@@ -148,8 +143,12 @@ pub struct EntryAddArgs {
 pub struct EntryGetArgs {
     #[arg(long)]
     pub socket: Option<PathBuf>,
-    pub id: String,
-    /// Field to print to stdout: password, username, url, notes, title, id.
+    /// System-generated entry id.
+    pub id: Option<String>,
+    /// Locate the entry by its user-supplied identifier.
+    #[arg(long)]
+    pub identifier: Option<String>,
+    /// Field to print to stdout: password, username, url, notes, title, id, identifier.
     #[arg(long, default_value = "password")]
     pub field: String,
 }
@@ -158,7 +157,14 @@ pub struct EntryGetArgs {
 pub struct EntryEditArgs {
     #[arg(long)]
     pub socket: Option<PathBuf>,
-    pub id: String,
+    /// System-generated entry id.
+    pub id: Option<String>,
+    /// Locate the entry by its user-supplied identifier.
+    #[arg(long)]
+    pub identifier: Option<String>,
+    /// Replace the user-supplied identifier.
+    #[arg(long = "new-identifier")]
+    pub new_identifier: Option<String>,
     #[arg(long)]
     pub title: String,
     #[arg(long, default_value = "")]
@@ -169,6 +175,34 @@ pub struct EntryEditArgs {
     pub notes: String,
     #[arg(long = "attr", value_name = "KEY=VALUE")]
     pub attributes: Vec<String>,
+}
+
+#[derive(Args)]
+pub struct EntryDeleteArgs {
+    #[arg(long)]
+    pub socket: Option<PathBuf>,
+    /// System-generated entry id.
+    pub id: Option<String>,
+    /// Locate the entry by its user-supplied identifier.
+    #[arg(long)]
+    pub identifier: Option<String>,
+}
+
+#[derive(Args)]
+pub struct EntrySearchArgs {
+    #[arg(long)]
+    pub socket: Option<PathBuf>,
+    /// Free-text query across identifier, fields, and attributes.
+    pub query: Option<String>,
+    /// Exact user-supplied identifier.
+    #[arg(long)]
+    pub identifier: Option<String>,
+    /// Attribute key to match.
+    #[arg(long)]
+    pub key: Option<String>,
+    /// Attribute value to match (case-insensitive substring).
+    #[arg(long)]
+    pub value: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -405,12 +439,27 @@ async fn cmd_vault(command: VaultCmd) -> Result<(), String> {
     }
 }
 
+enum EntryLocator {
+    Id(String),
+    Identifier(String),
+}
+
+fn entry_locator(id: Option<String>, identifier: Option<String>) -> Result<EntryLocator, String> {
+    match (id, identifier) {
+        (Some(_), Some(_)) => Err("provide either an entry id or --identifier, not both".into()),
+        (Some(id), None) => Ok(EntryLocator::Id(id)),
+        (None, Some(identifier)) => Ok(EntryLocator::Identifier(identifier)),
+        (None, None) => Err("provide an entry id or --identifier".into()),
+    }
+}
+
 async fn cmd_entry(command: EntryCmd) -> Result<(), String> {
     match command {
         EntryCmd::Add(args) => {
             let socket = resolve_socket(args.socket);
             let password = prompt_secret("Entry password: ")?;
             let input = EntryInput {
+                identifier: args.identifier,
                 title: args.title,
                 username: args.username,
                 password: password.to_string(),
@@ -428,7 +477,14 @@ async fn cmd_entry(command: EntryCmd) -> Result<(), String> {
         }
         EntryCmd::Get(args) => {
             let socket = resolve_socket(args.socket);
-            match send(&socket, Command::EntryGet { id: args.id }).await? {
+            let locator = entry_locator(args.id, args.identifier)?;
+            let command = match locator {
+                EntryLocator::Id(id) => Command::EntryGet { id },
+                EntryLocator::Identifier(identifier) => {
+                    Command::EntryGetByIdentifier { identifier }
+                }
+            };
+            match send(&socket, command).await? {
                 ResponseData::Entry(mut view) => {
                     let value = match args.field.as_str() {
                         "password" => Zeroizing::new(std::mem::take(&mut view.password)),
@@ -437,6 +493,7 @@ async fn cmd_entry(command: EntryCmd) -> Result<(), String> {
                         "notes" => Zeroizing::new(view.notes.clone()),
                         "title" => Zeroizing::new(view.title.clone()),
                         "id" => Zeroizing::new(view.id.clone()),
+                        "identifier" => Zeroizing::new(std::mem::take(&mut view.identifier)),
                         other => return Err(format!("unknown field '{other}'")),
                     };
                     print!("{}", value.as_str());
@@ -450,8 +507,22 @@ async fn cmd_entry(command: EntryCmd) -> Result<(), String> {
         }
         EntryCmd::Edit(args) => {
             let socket = resolve_socket(args.socket);
+            let locator = entry_locator(args.id, args.identifier)?;
             let password = prompt_secret("New entry password: ")?;
+            let identifier = match args.new_identifier {
+                Some(value) => value,
+                None => match &locator {
+                    EntryLocator::Identifier(value) => value.clone(),
+                    EntryLocator::Id(id) => {
+                        match send(&socket, Command::EntryGet { id: id.clone() }).await? {
+                            ResponseData::Entry(mut view) => std::mem::take(&mut view.identifier),
+                            _ => return Err("unexpected response from daemon".into()),
+                        }
+                    }
+                },
+            };
             let input = EntryInput {
+                identifier,
                 title: args.title,
                 username: args.username,
                 password: password.to_string(),
@@ -459,20 +530,54 @@ async fn cmd_entry(command: EntryCmd) -> Result<(), String> {
                 notes: args.notes,
                 attributes: parse_attributes(&args.attributes)?,
             };
+            let command = match locator {
+                EntryLocator::Id(id) => Command::EntryEdit { id, input },
+                EntryLocator::Identifier(identifier) => {
+                    Command::EntryEditByIdentifier { identifier, input }
+                }
+            };
             cmd_simple(
                 SocketArgs {
                     socket: Some(socket),
                 },
-                Command::EntryEdit { id: args.id, input },
+                command,
             )
             .await
         }
-        EntryCmd::Delete { socket, id } => {
-            cmd_simple(SocketArgs { socket }, Command::EntryDelete { id }).await
+        EntryCmd::Delete(args) => {
+            let locator = entry_locator(args.id, args.identifier)?;
+            let command = match locator {
+                EntryLocator::Id(id) => Command::EntryDelete { id },
+                EntryLocator::Identifier(identifier) => {
+                    Command::EntryDeleteByIdentifier { identifier }
+                }
+            };
+            cmd_simple(
+                SocketArgs {
+                    socket: args.socket,
+                },
+                command,
+            )
+            .await
         }
-        EntryCmd::Search { socket, query } => {
-            let socket = resolve_socket(socket);
-            match send(&socket, Command::EntrySearch { query }).await? {
+        EntryCmd::Search(args) => {
+            let socket = resolve_socket(args.socket);
+            let filter = EntryFilter {
+                query: args.query,
+                identifier: args.identifier,
+                key: args.key,
+                value: args.value,
+            };
+            let has_filter = filter.query.is_some()
+                || filter.identifier.is_some()
+                || filter.key.is_some()
+                || filter.value.is_some();
+            let command = if has_filter {
+                Command::EntryFind(filter)
+            } else {
+                Command::EntryList
+            };
+            match send(&socket, command).await? {
                 ResponseData::Entries(list) => {
                     print_entries(&list);
                     Ok(())
@@ -607,8 +712,8 @@ fn print_status(info: &StatusInfo) {
 fn print_entries(entries: &[EntrySummary]) {
     for entry in entries {
         println!(
-            "{}\t{}\t{}\t{}",
-            entry.id, entry.title, entry.username, entry.url
+            "{}\t{}\t{}\t{}\t{}",
+            entry.id, entry.identifier, entry.title, entry.username, entry.url
         );
     }
 }

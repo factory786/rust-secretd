@@ -1,12 +1,13 @@
 use std::fs;
 
-use secretd::vault::entry::EntryInput;
+use secretd::vault::entry::{EntryFilter, EntryInput};
 use secretd::vault::store::{Vault, VaultError};
 use tempfile::tempdir;
 
-fn input(title: &str, password: &str) -> EntryInput {
+fn input(identifier: &str, password: &str) -> EntryInput {
     EntryInput {
-        title: title.into(),
+        identifier: identifier.into(),
+        title: identifier.into(),
         username: "user".into(),
         password: password.into(),
         url: "https://example.test".into(),
@@ -273,4 +274,236 @@ fn corrupt_restore_does_not_destroy_vault() {
     let mut reloaded = Vault::load(&path).unwrap();
     reloaded.unlock_master("master").unwrap();
     assert_eq!(reloaded.list_entries().unwrap().len(), 1);
+}
+
+#[test]
+fn identifiers_must_be_unique_and_non_empty() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("vault.bin");
+    let mut vault = Vault::create(&path, "master").unwrap();
+    vault.add_entry(input("mail", "pw")).unwrap();
+
+    assert!(matches!(
+        vault.add_entry(input("mail", "other")),
+        Err(VaultError::IdentifierExists)
+    ));
+
+    let mut empty = input("x", "pw");
+    empty.identifier = "   ".into();
+    assert!(matches!(
+        vault.add_entry(empty),
+        Err(VaultError::InvalidIdentifier)
+    ));
+
+    let mut control = input("y", "pw");
+    control.identifier = "bad\tid".into();
+    assert!(matches!(
+        vault.add_entry(control),
+        Err(VaultError::InvalidIdentifier)
+    ));
+}
+
+#[test]
+fn lookup_and_mutation_by_identifier() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("vault.bin");
+    let mut vault = Vault::create(&path, "master").unwrap();
+    let id = vault.add_entry(input("work-mail", "pw")).unwrap();
+
+    let view = vault.get_entry_by_identifier("work-mail").unwrap();
+    assert_eq!(view.id, id);
+    assert_eq!(view.identifier, "work-mail");
+    assert_eq!(view.password, "pw");
+    assert!(matches!(
+        vault.get_entry_by_identifier("missing"),
+        Err(VaultError::EntryNotFound)
+    ));
+
+    let mut updated = input("work-mail", "new");
+    updated.title = "Mail".into();
+    vault
+        .edit_entry_by_identifier("work-mail", updated)
+        .unwrap();
+    assert_eq!(vault.get_entry(&id).unwrap().password, "new");
+
+    let mut renamed = input("personal-mail", "new");
+    renamed.title = "Mail".into();
+    vault
+        .edit_entry_by_identifier("work-mail", renamed)
+        .unwrap();
+    assert!(matches!(
+        vault.get_entry_by_identifier("work-mail"),
+        Err(VaultError::EntryNotFound)
+    ));
+    assert_eq!(
+        vault.get_entry_by_identifier("personal-mail").unwrap().id,
+        id
+    );
+
+    vault.delete_entry_by_identifier("personal-mail").unwrap();
+    assert!(vault.list_entries().unwrap().is_empty());
+}
+
+#[test]
+fn search_by_identifier_attribute_and_text() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("vault.bin");
+    let mut vault = Vault::create(&path, "master").unwrap();
+
+    let mut mail = input("work-mail", "pw");
+    mail.attributes.insert("env".into(), "production".into());
+    mail.attributes.insert("team".into(), "platform".into());
+    vault.add_entry(mail).unwrap();
+
+    let mut db = input("prod-db", "pw2");
+    db.attributes.insert("env".into(), "production".into());
+    db.attributes.insert("team".into(), "data".into());
+    vault.add_entry(db).unwrap();
+
+    let by_identifier = vault
+        .find_entries(&EntryFilter {
+            identifier: Some("work-mail".into()),
+            ..EntryFilter::default()
+        })
+        .unwrap();
+    assert_eq!(by_identifier.len(), 1);
+    assert_eq!(by_identifier[0].identifier, "work-mail");
+
+    let by_pair = vault
+        .find_entries(&EntryFilter {
+            key: Some("env".into()),
+            value: Some("prod".into()),
+            ..EntryFilter::default()
+        })
+        .unwrap();
+    assert_eq!(by_pair.len(), 2);
+
+    let by_exact_pair = vault
+        .find_entries(&EntryFilter {
+            key: Some("team".into()),
+            value: Some("data".into()),
+            ..EntryFilter::default()
+        })
+        .unwrap();
+    assert_eq!(by_exact_pair.len(), 1);
+    assert_eq!(by_exact_pair[0].identifier, "prod-db");
+
+    let by_attribute_value = vault
+        .find_entries(&EntryFilter {
+            value: Some("platform".into()),
+            ..EntryFilter::default()
+        })
+        .unwrap();
+    assert_eq!(by_attribute_value.len(), 1);
+    assert_eq!(by_attribute_value[0].identifier, "work-mail");
+
+    let by_text = vault.search_entries("platform").unwrap();
+    assert_eq!(by_text.len(), 1);
+    assert_eq!(by_text[0].identifier, "work-mail");
+
+    let by_identifier_text = vault.search_entries("prod-db").unwrap();
+    assert_eq!(by_identifier_text.len(), 1);
+    assert_eq!(by_identifier_text[0].identifier, "prod-db");
+}
+
+#[test]
+fn identifier_persists_across_reload() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("vault.bin");
+    {
+        let mut vault = Vault::create(&path, "master").unwrap();
+        vault.add_entry(input("work-mail", "pw")).unwrap();
+    }
+
+    let mut vault = Vault::load(&path).unwrap();
+    vault.unlock_master("master").unwrap();
+    let view = vault.get_entry_by_identifier("work-mail").unwrap();
+    assert_eq!(view.password, "pw");
+    assert_eq!(view.identifier, "work-mail");
+}
+
+#[test]
+fn legacy_v1_entries_are_migrated_to_identifiers() {
+    use std::collections::BTreeMap;
+
+    use secretd::auth::master;
+    use secretd::crypto::{self, encryption, kdf, key_wrapping, Key};
+    use secretd::vault::format::{EncryptedEntry, VaultFile, MAGIC};
+    use serde::Serialize;
+
+    #[derive(Serialize)]
+    struct LegacyEntry {
+        id: String,
+        title: String,
+        username: String,
+        password: String,
+        url: String,
+        notes: String,
+        attributes: BTreeMap<String, String>,
+        created: u64,
+        modified: u64,
+        format_version: u16,
+    }
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("vault.bin");
+
+    let vault_id = crypto::random_bytes::<16>();
+    let imk = Key::generate();
+    let vek = Key::generate();
+    let master = master::create("master", &vault_id, &imk).unwrap();
+    let vek_kek = kdf::hkdf_sha256(imk.as_bytes(), &[], b"secretd/vek-kek").unwrap();
+    let wrapped_vek = key_wrapping::wrap(&vek_kek, &vek, &crypto::aad_vek(&vault_id)).unwrap();
+
+    let entry_id = "legacy-entry-id".to_string();
+    let legacy = LegacyEntry {
+        id: entry_id.clone(),
+        title: "mail".into(),
+        username: "user".into(),
+        password: "pw".into(),
+        url: String::new(),
+        notes: String::new(),
+        attributes: BTreeMap::new(),
+        created: 1,
+        modified: 1,
+        format_version: 1,
+    };
+    let plaintext = bincode::serialize(&legacy).unwrap();
+    let (nonce, ciphertext) =
+        encryption::encrypt(&vek, &plaintext, &crypto::aad_entry(&vault_id, &entry_id)).unwrap();
+
+    let file = VaultFile {
+        magic: MAGIC,
+        format_version: 1,
+        vault_id,
+        master,
+        wrapped_vek,
+        profiles: Vec::new(),
+        entries: vec![EncryptedEntry {
+            id: entry_id.clone(),
+            nonce,
+            ciphertext,
+        }],
+    };
+    fs::write(&path, bincode::serialize(&file).unwrap()).unwrap();
+
+    let mut vault = Vault::load(&path).unwrap();
+    vault.unlock_master("master").unwrap();
+    let view = vault.get_entry_by_identifier(&entry_id).unwrap();
+    assert_eq!(view.password, "pw");
+    assert_eq!(view.identifier, entry_id);
+
+    // Saving rewrites the container in the current format; it stays readable.
+    vault.save().unwrap();
+    drop(vault);
+
+    let mut reloaded = Vault::load(&path).unwrap();
+    reloaded.unlock_master("master").unwrap();
+    assert_eq!(
+        reloaded
+            .get_entry_by_identifier(&entry_id)
+            .unwrap()
+            .password,
+        "pw"
+    );
 }

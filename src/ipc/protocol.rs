@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::auth::profile::ProfileSummary;
-use crate::vault::entry::{EntryInput, EntrySummary, EntryView};
+use crate::vault::entry::{EntryFilter, EntryInput, EntrySummary, EntryView};
 
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 
@@ -61,6 +61,21 @@ pub enum Command {
     VaultRestore {
         path: String,
     },
+    /// Locate an entry by its user-supplied identifier.
+    EntryGetByIdentifier {
+        identifier: String,
+    },
+    /// Edit an entry located by its user-supplied identifier.
+    EntryEditByIdentifier {
+        identifier: String,
+        input: EntryInput,
+    },
+    /// Delete an entry located by its user-supplied identifier.
+    EntryDeleteByIdentifier {
+        identifier: String,
+    },
+    /// Structured search by free text, identifier, and/or attribute pair.
+    EntryFind(EntryFilter),
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -108,6 +123,8 @@ pub enum ProtocolError {
     AuthenticationFailed,
     TooManyAttempts,
     EntryNotFound,
+    IdentifierExists,
+    InvalidIdentifier,
     ProfileNotFound,
     LastRecovery,
     InvalidRequest(String),
@@ -126,6 +143,8 @@ impl std::fmt::Display for ProtocolError {
                 write!(f, "too many failed attempts; try again later")
             }
             ProtocolError::EntryNotFound => write!(f, "entry not found"),
+            ProtocolError::IdentifierExists => write!(f, "entry identifier already exists"),
+            ProtocolError::InvalidIdentifier => write!(f, "invalid entry identifier"),
             ProtocolError::ProfileNotFound => write!(f, "profile not found"),
             ProtocolError::LastRecovery => {
                 write!(f, "refusing to remove the final recovery mechanism")

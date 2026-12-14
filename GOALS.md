@@ -310,7 +310,7 @@ associated-data binding, so identifiers can change without rewrapping keys.
 `profile_identifier_persists_across_reload`,
 `legacy_v2_profiles_are_migrated_to_identifiers`, and daemon profile identifier
 commands in `tests/daemon.rs::daemon_end_to_end`.
-**Commit:** _pending_.
+**Commit:** `a850ddb` (feature branch `feature/G52-profile-identifier`).
 **References:** `REQUIREMENTS.md` §6, `DESIGN.md` §5.1, §5.2, §6.1.
 
 ### G28 — Additional authentication providers ⬜

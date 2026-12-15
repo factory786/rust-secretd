@@ -660,7 +660,7 @@ Manual Xvfb validation covered MASTERKEY focus and Enter submission, two-factor
 Enter advance and submit, and opening, selecting, and using a file from the
 file selector.
 
-**Commit:** Pending.
+**Commit:** `8384192` (feature branch `feature/G59-unlock-gui-config`).
 
 ---
 

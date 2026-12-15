@@ -818,6 +818,7 @@ impl GuiApp {
         let mut edit = None;
         let mut delete = None;
         egui::ScrollArea::vertical()
+            .id_salt("factor-list")
             .max_height(220.0)
             .show(ui, |ui| {
                 for factor in self.factors.clone() {
@@ -1010,6 +1011,7 @@ impl GuiApp {
         let mut enable = None;
         let mut disable = None;
         egui::ScrollArea::vertical()
+            .id_salt("profile-list")
             .max_height(220.0)
             .show(ui, |ui| {
                 for profile in self.profiles.clone() {
@@ -1096,6 +1098,7 @@ impl GuiApp {
             ui.separator();
             ui.label("Factors (AND within this profile)");
             egui::ScrollArea::vertical()
+                .id_salt("profile-factor-picker")
                 .max_height(180.0)
                 .show(ui, |ui| {
                     for factor in self.factors.clone() {
@@ -1190,8 +1193,23 @@ impl GuiApp {
 
 impl eframe::App for GuiApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let frame = egui::Frame::new()
+            .fill(egui::Color32::from_black_alpha(180))
+            .inner_margin(egui::Margin::same(12))
+            .corner_radius(10.0);
+        frame.show(ui, |ui| self.render_app(ui));
+    }
+}
+
+impl GuiApp {
+    fn render_app(&mut self, ui: &mut egui::Ui) {
         let mut refresh = false;
+        let mut close = false;
         ui.horizontal(|ui| {
+            let drag = ui.add(egui::Label::new("::").sense(egui::Sense::drag()));
+            if drag.drag_started() {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
             ui.heading("secretd");
             if let Some(status) = &self.status {
                 ui.label(format!(
@@ -1203,6 +1221,9 @@ impl eframe::App for GuiApp {
             }
             if ui.button("Refresh").clicked() {
                 refresh = true;
+            }
+            if ui.button("Exit").clicked() {
+                close = true;
             }
         });
         ui.separator();
@@ -1230,6 +1251,9 @@ impl eframe::App for GuiApp {
         if refresh {
             self.refresh();
         }
+        if close {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
     }
 }
 
@@ -1240,6 +1264,103 @@ fn new_request_id() -> String {
         .collect()
 }
 
+/// Shared borderless, transparent overlay viewport for GUI windows.
+pub(crate) fn overlay_viewport(
+    title: &str,
+    size: [f32; 2],
+    resizable: bool,
+) -> egui::ViewportBuilder {
+    let viewport = egui::ViewportBuilder::default()
+        .with_title(title)
+        .with_inner_size(size)
+        .with_resizable(resizable)
+        .with_decorations(false)
+        .with_transparent(true)
+        .with_active(true);
+    #[cfg(target_os = "linux")]
+    let viewport =
+        if std::env::var_os("DISPLAY").is_some() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            // StumpWM and other tiling WMs otherwise re-tile the window away from
+            // the requested center. Override-redirect keeps the overlay unmanaged.
+            viewport
+                .with_override_redirect(true)
+                .with_window_type(egui::X11WindowType::Dialog)
+        } else {
+            viewport
+        };
+    viewport
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn focus_overlay_window(title: &str) {
+    if std::env::var_os("DISPLAY").is_none() || std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        return;
+    }
+    let title = title.to_string();
+    std::thread::spawn(move || {
+        use std::time::Duration;
+
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, InputFocus, MapState};
+        use x11rb::wrapper::ConnectionExt as _;
+
+        let pid = std::process::id();
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(50));
+            let Ok((connection, screen)) = x11rb::connect(None) else {
+                continue;
+            };
+            let root = connection.setup().roots[screen].root;
+            let Ok(pid_atom) = connection.intern_atom(false, b"_NET_WM_PID") else {
+                continue;
+            };
+            let Ok(pid_atom) = pid_atom.reply() else {
+                continue;
+            };
+            let Ok(tree) = connection.query_tree(root) else {
+                continue;
+            };
+            let Ok(tree) = tree.reply() else {
+                continue;
+            };
+            let mut stack = tree.children;
+            while let Some(window) = stack.pop() {
+                let matches_pid = connection
+                    .get_property(false, window, pid_atom.atom, AtomEnum::CARDINAL, 0, 1)
+                    .ok()
+                    .and_then(|cookie| cookie.reply().ok())
+                    .and_then(|reply| reply.value32().and_then(|mut values| values.next()))
+                    .is_some_and(|value| value == pid);
+                let matches_title = connection
+                    .get_property(false, window, AtomEnum::WM_NAME, AtomEnum::STRING, 0, 1024)
+                    .ok()
+                    .and_then(|cookie| cookie.reply().ok())
+                    .is_some_and(|reply| reply.value == title.as_bytes());
+                let viewable = connection
+                    .get_window_attributes(window)
+                    .ok()
+                    .and_then(|cookie| cookie.reply().ok())
+                    .is_some_and(|attributes| attributes.map_state == MapState::VIEWABLE);
+                if matches_pid && matches_title && viewable {
+                    let _ =
+                        connection.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME);
+                    let _ = connection.flush();
+                    let _ = connection.sync();
+                    return;
+                }
+                if let Ok(children) = connection.query_tree(window) {
+                    if let Ok(children) = children.reply() {
+                        stack.extend(children.children);
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn focus_overlay_window(_title: &str) {}
+
 /// Start the general graphical client.
 pub fn run(socket: Option<PathBuf>) -> Result<(), String> {
     if !crate::cli::commands::gui_session_available() {
@@ -1248,12 +1369,12 @@ pub fn run(socket: Option<PathBuf>) -> Result<(), String> {
     let socket = socket.unwrap_or_else(crate::cli::commands::default_socket_path);
     let app = GuiApp::new(socket);
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("secretd")
-            .with_inner_size([1100.0, 800.0])
+        viewport: overlay_viewport("secretd", [1100.0, 800.0], true)
             .with_min_inner_size([860.0, 600.0]),
+        centered: true,
         ..Default::default()
     };
+    focus_overlay_window("secretd");
     eframe::run_native(
         "secretd",
         options,
@@ -1271,6 +1392,15 @@ mod tests {
         let app = GuiApp::new(PathBuf::from("/nonexistent/secretd.sock"));
         assert!(app.status.is_none());
         assert!(app.notice.as_ref().is_some_and(|notice| notice.error));
+    }
+
+    #[test]
+    fn overlay_viewport_is_borderless_and_transparent() {
+        let viewport = overlay_viewport("test", [100.0, 100.0], false);
+        assert_eq!(viewport.decorations, Some(false));
+        assert_eq!(viewport.transparent, Some(true));
+        assert_eq!(viewport.active, Some(true));
+        assert_eq!(viewport.resizable, Some(false));
     }
 
     #[test]

@@ -204,8 +204,11 @@ command-line arguments. `secretd unlock --gui` uses an in-process graphical
 password dialog instead. When standard input is not a terminal, `unlock` tries
 the dialog automatically if a graphical session is available. The dialog masks
 input and passes the secret directly to the CLI process; no external helper
-program is run. `entry get` writes only the requested value to stdout; status
-and diagnostics go to stderr.
+program is run. The dialog and the general `secretd gui` window are borderless,
+translucent overlays centered on the primary monitor. On X11 they are created
+as override-redirect dialog windows so tiling window managers such as StumpWM
+cannot re-tile or reposition them. `entry get` writes only the requested value
+to stdout; status and diagnostics go to stderr.
 
 ## Default paths
 

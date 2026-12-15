@@ -640,6 +640,14 @@ directly. It presents:
 
 The GUI must never log or persist plaintext factor secrets.
 
+Both the general GUI and the graphical password prompt are presented as
+borderless, translucent, centered overlay windows. On X11 the viewport uses
+override-redirect and dialog window type so tiling window managers such as
+StumpWM cannot re-tile or reposition the window; a best-effort X11 helper
+assigns keyboard focus to the unmanaged window. On compositing desktops the
+alpha channel blends the overlay with the desktop; without a compositor the
+window remains opaque.
+
 ## 5.6 Profile Independence
 
 Every profile shall be independently recoverable and revocable.

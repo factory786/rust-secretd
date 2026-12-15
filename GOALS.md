@@ -537,7 +537,7 @@ that every supplied file path belongs to a file factor in the selected profile.
 `factor_specs_reject_invalid_forms`,
 `unlock_factor_files_require_file_factors_and_paths`.
 
-**Commit:** pending.
+**Commit:** `60723cc` (feature branch `feature/G56-unified-factor-option`).
 
 ---
 

@@ -563,7 +563,7 @@ returning `ProtocolError::ProfileUnlockRequired`; `profile add
 `v5_upgrade_sets_zero_unlock_window_and_current_version`, and the daemon
 profile-edit/unlock-window assertions in `tests/daemon.rs`.
 
-**Commit:** pending.
+**Commit:** `9428af1` (feature branch `feature/G57-G58-unlock-window-gui`).
 
 ---
 
@@ -588,7 +588,7 @@ creation/credential collection/unlock-window editing/enable/disable/deletion.
 check, and the repository-wide `cargo fmt`, `cargo check`, `cargo clippy`, and
 `cargo test` runs. Interactive GUI rendering is not automated.
 
-**Commit:** pending.
+**Commit:** `9428af1` (feature branch `feature/G57-G58-unlock-window-gui`).
 
 ---
 

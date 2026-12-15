@@ -630,7 +630,7 @@ validation covered default GUI launch from a TTY, `--profile-identifier`
 preselection, `--factor` file-path prefill, MASTERKEY and profile unlock, and
 cancel reporting.
 
-**Commit:** Pending.
+**Commit:** `4c43cac` (feature branch `feature/G59-unlock-gui-config`).
 
 ---
 

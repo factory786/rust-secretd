@@ -38,6 +38,9 @@ The central design idea is:
 - **Graphical unlock and management** — `secretd gui` shows all unlock options,
   fades disabled profiles, and manages factors and profiles.
   `secretd unlock --gui` opens the same unlock view in a standalone window.
+- **Proactive unlock entry** — the unlock view preselects an unlock option,
+  focuses the first factor, advances with Enter, and offers a file selector for
+  file factors.
 - **Session lifecycle** — explicit lock/unlock, inactivity auto-lock, session
   TTL, and authentication retry limiting.
 - **Secure IPC** — versioned, length-prefixed protocol over a
@@ -210,8 +213,17 @@ program is run.
 
 By default, `secretd unlock` uses the graphical view whenever a graphical
 desktop session is available, even when standard input is a terminal. This is
-configurable with `unlock_gui` (see [Configuration](#configuration)). The
-standalone unlock view and the general `secretd gui` window are borderless,
+configurable with `unlock_gui` (see [Configuration](#configuration)).
+
+The unlock view is proactive: it preselects MASTERKEY when allowed (otherwise
+the first usable profile) and focuses the first credential input. Enter in a
+filled factor field advances to the next factor, and Enter on the final factor
+submits the unlock. File factors have a Browse button that opens an in-process
+file selector; choosing a file fills the path and advances to the next factor.
+If submission is attempted with missing credentials, focus moves to the first
+factor that still needs input.
+
+The standalone unlock view and the general `secretd gui` window are borderless,
 translucent overlays centered on the primary monitor. On X11 they are created
 as override-redirect dialog windows so tiling window managers such as StumpWM
 cannot re-tile or reposition them. `entry get` writes only the requested value

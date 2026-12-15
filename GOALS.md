@@ -634,6 +634,36 @@ cancel reporting.
 
 ---
 
+### G60 — Proactive unlock GUI input flow ✅
+
+The unlock views guide credential entry: they preselect an unlock option and
+focus the first factor, support Enter to advance or submit, move focus to the
+first missing factor, and provide an in-process file selector for file factors.
+
+**Implementation:** `src/gui.rs` adds `FocusTarget`, `FilePicker`, and the
+`ensure_unlock_choice`, `advance_after_factor`, and `open_file_picker` helpers.
+The unlock view selects MASTERKEY when allowed, otherwise the first usable
+profile, and focuses its first functional factor. Selecting a profile focuses
+its first factor. Enter in the MASTERKEY field submits the MASTERKEY unlock.
+Enter in a filled factor field advances to the next functional factor, or
+submits the profile unlock on the final factor. Missing credentials focus the
+first factor that still needs input, and failed profile unlocks refocus the
+first factor. File factors show a Browse button and open an in-process
+`egui::Modal` directory browser with Up/Home navigation, directory traversal,
+file selection, double-click or Enter to use, and Cancel. Background text focus
+is surrendered while the modal is open.
+
+**Tests:** `file_picker_lists_directories_before_files`,
+`file_picker_starts_in_parent_of_current_file`, `cargo fmt --check`,
+`cargo check`, `cargo clippy --all-targets --all-features`, and `cargo test`.
+Manual Xvfb validation covered MASTERKEY focus and Enter submission, two-factor
+Enter advance and submit, and opening, selecting, and using a file from the
+file selector.
+
+**Commit:** `8384192` (feature branch `feature/G59-unlock-gui-config`).
+
+---
+
 ## 7. Testing and security validation
 
 ### G42 — Cryptographic tests ✅

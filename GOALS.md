@@ -510,7 +510,7 @@ are introduced without backward compatibility.
 `profile_rejects_unknown_duplicate_or_missing_factors`,
 `factor_list_reports_usage_and_functional_status`; daemon factor coverage in
 `tests/daemon.rs::daemon_end_to_end`.
-**Commit:** `174089d` (feature branch `feature/G55-user-factors`).
+**Commit:** `ee16e0c` (feature branch `feature/G55-user-factors`).
 **References:** `REQUIREMENTS.md` §5, §6, `DESIGN.md` §4.4–§4.7, §5.1–§5.3.
 
 ---

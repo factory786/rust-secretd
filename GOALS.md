@@ -48,7 +48,7 @@ manually.
 | Vault and persistence | 7 | 0 | 2 |
 | Authentication and profiles | 10 | 0 | 1 |
 | Daemon and session | 5 | 0 | 1 |
-| IPC and CLI | 7 | 1 | 1 |
+| IPC and CLI | 8 | 1 | 1 |
 | Testing and security validation | 4 | 1 | 3 |
 | Future extensions | 0 | 0 | 1 |
 
@@ -515,6 +515,29 @@ backward compatibility.
 `tests/daemon.rs::daemon_end_to_end`.
 **Commit:** `ee16e0c` (feature branch `feature/G55-user-factors`).
 **References:** `REQUIREMENTS.md` §5, §6, `DESIGN.md` §4.4–§4.7, §5.1–§5.3.
+
+---
+
+### G56 — Unified factor CLI option ✅
+
+`profile add` and `unlock` accept a single repeatable `--factor` option instead
+of separate `--factor` and `--factor-file` options. Password factors use
+`--factor IDENTIFIER`; file factors use `--factor IDENTIFIER=PATH`. The parser
+rejects duplicate identifiers, empty identifiers or paths, file paths on
+non-file factors, unknown factors, and `--factor` when unlocking with
+MASTERKEYS.
+
+**Implementation:** `src/cli/commands.rs` adds `FactorSpec`,
+`parse_factor_specs`, `factor_file_paths`, and `unlock_factor_files`; profile
+creation resolves each spec against existing factors and `unlock` validates
+that every supplied file path belongs to a file factor in the selected profile.
+`README.md` examples use the unified option.
+
+**Tests:** `src/cli/commands.rs::factor_specs_accept_identifier_and_optional_path`,
+`factor_specs_reject_invalid_forms`,
+`unlock_factor_files_require_file_factors_and_paths`.
+
+**Commit:** pending.
 
 ---
 

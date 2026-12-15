@@ -144,12 +144,12 @@ secretd profile add --identifier laptop --name laptop --factor laptop-pw
 secretd profile add --identifier phone --name phone \
   --factor laptop-pw --factor phone-finger
 secretd profile add --identifier file-profile --name file-profile \
-  --factor recovery-file
+  --factor recovery-file=~/recovery.key
 secretd profile list
 secretd lock
 secretd unlock --profile-identifier laptop
 secretd unlock --profile-identifier file-profile \
-  --factor-file recovery-file=~/recovery.key
+  --factor recovery-file=~/recovery.key
 secretd factor edit --identifier laptop-pw --password
 secretd profile delete --identifier phone
 secretd factor delete --identifier phone-finger
@@ -173,9 +173,9 @@ Password factors have a retention mode:
 
 Neither mode stores the password itself. Password and file factors store only
 an Argon2id salt, KDF parameters and an authenticated verifier. File factors
-derive their key from the file bytes; the file content is never stored. For
-unlock, pass file factors with repeatable
-`--factor-file <factor-identifier>=<path>` or answer the path prompt.
+derive their key from the file bytes; the file content is never stored. Use the
+repeatable `--factor <factor-identifier>=<path>` option to supply file factors
+during profile creation and unlock, or answer the path prompt.
 
 Bluetooth and fingerprint factors can be created and referenced by profiles,
 but they are non-functional until real providers are implemented. They are

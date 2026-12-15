@@ -107,8 +107,8 @@ pub struct UnlockArgs {
     #[arg(long)]
     pub gui: bool,
     /// File factor path as IDENTIFIER=PATH; repeat for multiple file factors.
-    #[arg(long = "factor-file", value_name = "IDENTIFIER=PATH")]
-    pub factor_file: Vec<String>,
+    #[arg(long = "factor", value_name = "IDENTIFIER=PATH")]
+    pub factor: Vec<String>,
 }
 
 #[derive(Subcommand)]
@@ -312,12 +312,9 @@ pub struct ProfileAddArgs {
     pub name: String,
     #[arg(long, default_value = "")]
     pub description: String,
-    /// Factor identifier; repeat for multiple factors.
-    #[arg(long = "factor", value_name = "IDENTIFIER")]
+    /// Factor identifier; append =PATH for file factors. Repeat for multiple factors.
+    #[arg(long = "factor", value_name = "IDENTIFIER[=PATH]")]
     pub factor: Vec<String>,
-    /// File factor path as IDENTIFIER=PATH; repeat for multiple file factors.
-    #[arg(long = "factor-file", value_name = "IDENTIFIER=PATH")]
-    pub factor_file: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
@@ -734,7 +731,7 @@ async fn resolve_factor(
 fn prompt_text(prompt: &str) -> Result<String, String> {
     if !io::stdin().is_terminal() {
         return Err(format!(
-            "cannot prompt for '{prompt}' without a TTY; supply --factor-file IDENTIFIER=PATH"
+            "cannot prompt for '{prompt}' without a TTY; supply --factor IDENTIFIER=PATH"
         ));
     }
     print!("{prompt}");
@@ -748,23 +745,71 @@ fn prompt_text(prompt: &str) -> Result<String, String> {
     Ok(line.trim_end_matches(['\r', '\n']).to_string())
 }
 
-fn parse_factor_files(items: &[String]) -> Result<BTreeMap<String, PathBuf>, String> {
-    let mut files = BTreeMap::new();
+#[derive(Debug, PartialEq, Eq)]
+struct FactorSpec {
+    identifier: String,
+    file: Option<PathBuf>,
+}
+
+fn parse_factor_specs(items: &[String]) -> Result<Vec<FactorSpec>, String> {
+    let mut specs = Vec::with_capacity(items.len());
+    let mut seen = HashSet::new();
     for item in items {
-        let (identifier, path) = item
-            .split_once('=')
-            .ok_or_else(|| format!("factor file '{item}' must be IDENTIFIER=PATH"))?;
-        if identifier.is_empty() || path.is_empty() {
-            return Err(format!("factor file '{item}' must be IDENTIFIER=PATH"));
+        let (identifier, file) = match item.split_once('=') {
+            Some((identifier, path)) => {
+                if identifier.is_empty() || path.is_empty() {
+                    return Err(format!(
+                        "factor '{item}' must be IDENTIFIER or IDENTIFIER=PATH"
+                    ));
+                }
+                (identifier.to_string(), Some(PathBuf::from(path)))
+            }
+            None => {
+                if item.is_empty() {
+                    return Err("factor identifier must not be empty".into());
+                }
+                (item.clone(), None)
+            }
+        };
+        if !seen.insert(identifier.clone()) {
+            return Err(format!("factor '{identifier}' supplied more than once"));
         }
-        if files
-            .insert(identifier.to_string(), PathBuf::from(path))
-            .is_some()
-        {
-            return Err(format!(
-                "factor file for '{identifier}' supplied more than once"
-            ));
+        specs.push(FactorSpec { identifier, file });
+    }
+    Ok(specs)
+}
+
+fn factor_file_paths(specs: &[FactorSpec]) -> BTreeMap<String, PathBuf> {
+    specs
+        .iter()
+        .filter_map(|spec| {
+            spec.file
+                .clone()
+                .map(|path| (spec.identifier.clone(), path))
+        })
+        .collect()
+}
+
+fn unlock_factor_files(
+    factors: &[FactorSummary],
+    specs: &[FactorSpec],
+) -> Result<BTreeMap<String, PathBuf>, String> {
+    let mut files = BTreeMap::new();
+    for spec in specs {
+        let factor = factors
+            .iter()
+            .find(|factor| factor.identifier == spec.identifier)
+            .ok_or_else(|| format!("factor '{}' is not part of this profile", spec.identifier))?;
+        if factor.kind != FactorKind::File {
+            return Err(format!("factor '{}' is not a file factor", spec.identifier));
         }
+        let path = spec.file.clone().ok_or_else(|| {
+            format!(
+                "file factor '{}' requires --factor {}=PATH",
+                spec.identifier, spec.identifier
+            )
+        })?;
+        files.insert(spec.identifier.clone(), path);
     }
     Ok(files)
 }
@@ -833,10 +878,13 @@ fn factor_credentials(
 
 async fn cmd_unlock(args: UnlockArgs) -> Result<(), String> {
     let socket = resolve_socket(args.socket);
-    let factor_files = parse_factor_files(&args.factor_file)?;
+    let factor_specs = parse_factor_specs(&args.factor)?;
     let use_gui = args.gui || !io::stdin().is_terminal();
     let command = match (args.profile, args.profile_identifier) {
         (None, None) => {
+            if !factor_specs.is_empty() {
+                return Err("--factor is only valid with --profile or --profile-identifier".into());
+            }
             let prompts = vec!["MASTERKEY: ".to_string()];
             let password = prompt_unlock_secrets(&prompts, use_gui)?
                 .pop()
@@ -847,6 +895,7 @@ async fn cmd_unlock(args: UnlockArgs) -> Result<(), String> {
         }
         (profile, profile_identifier) => {
             let profile = resolve_profile(&socket, profile, profile_identifier).await?;
+            let factor_files = unlock_factor_files(&profile.factors, &factor_specs)?;
             let credentials = factor_credentials(&profile.factors, &factor_files, use_gui, false)?;
             if credentials.is_empty() {
                 return Err("profile has no functional factors".into());
@@ -1214,26 +1263,26 @@ async fn cmd_profile(command: ProfileCmd) -> Result<(), String> {
         ProfileCmd::Add(args) => {
             let socket = resolve_socket(args.socket);
             ensure_unlocked(&socket).await?;
-            if args.factor.is_empty() {
+            let specs = parse_factor_specs(&args.factor)?;
+            if specs.is_empty() {
                 return Err("provide at least one --factor IDENTIFIER".into());
             }
             let available = list_factors(&socket).await?;
-            let mut selected = Vec::with_capacity(args.factor.len());
-            let mut seen = HashSet::new();
-            for identifier in &args.factor {
+            let mut selected = Vec::with_capacity(specs.len());
+            for spec in &specs {
                 let factor = available
                     .iter()
-                    .find(|factor| &factor.identifier == identifier)
-                    .ok_or_else(|| format!("factor '{identifier}' not found"))?;
-                if !seen.insert(factor.id.clone()) {
-                    return Err(format!("factor '{identifier}' supplied more than once"));
+                    .find(|factor| factor.identifier == spec.identifier)
+                    .ok_or_else(|| format!("factor '{}' not found", spec.identifier))?;
+                if spec.file.is_some() && factor.kind != FactorKind::File {
+                    return Err(format!("factor '{}' is not a file factor", spec.identifier));
                 }
                 selected.push(factor.clone());
             }
             if !selected.iter().any(|factor| factor.functional) {
                 return Err("profile requires at least one functional factor".into());
             }
-            let factor_files = parse_factor_files(&args.factor_file)?;
+            let factor_files = factor_file_paths(&specs);
             let credentials = factor_credentials(&selected, &factor_files, false, true)?;
             let factor_ids = selected.iter().map(|factor| factor.id.clone()).collect();
             match send(
@@ -1420,6 +1469,79 @@ mod tests {
             ),
             receiver,
         )
+    }
+
+    fn factor_summary(identifier: &str, kind: FactorKind) -> FactorSummary {
+        FactorSummary {
+            id: format!("{identifier}-id"),
+            identifier: identifier.into(),
+            name: identifier.into(),
+            description: String::new(),
+            kind,
+            password_mode: (kind == FactorKind::Password).then_some(PasswordMode::Session),
+            functional: kind == FactorKind::Password || kind == FactorKind::File,
+            cached: false,
+            profile_count: 0,
+        }
+    }
+
+    #[test]
+    fn factor_specs_accept_identifier_and_optional_path() {
+        let specs = parse_factor_specs(&[
+            "laptop-pw".into(),
+            "recovery=/tmp/recovery.key".into(),
+            "other=/tmp/a=b".into(),
+        ])
+        .unwrap();
+        assert_eq!(specs[0].identifier, "laptop-pw");
+        assert!(specs[0].file.is_none());
+        assert_eq!(
+            specs[1].file.as_deref(),
+            Some(Path::new("/tmp/recovery.key"))
+        );
+        assert_eq!(specs[2].file.as_deref(), Some(Path::new("/tmp/a=b")));
+
+        let files = factor_file_paths(&specs);
+        assert_eq!(
+            files.get("recovery"),
+            Some(&PathBuf::from("/tmp/recovery.key"))
+        );
+        assert!(!files.contains_key("laptop-pw"));
+    }
+
+    #[test]
+    fn factor_specs_reject_invalid_forms() {
+        for items in [
+            vec!["".to_string()],
+            vec!["=path".to_string()],
+            vec!["identifier=".to_string()],
+            vec!["identifier".to_string(), "identifier=path".to_string()],
+        ] {
+            assert!(parse_factor_specs(&items).is_err());
+        }
+    }
+
+    #[test]
+    fn unlock_factor_files_require_file_factors_and_paths() {
+        let factors = vec![
+            factor_summary("recovery", FactorKind::File),
+            factor_summary("laptop-pw", FactorKind::Password),
+        ];
+        let specs = parse_factor_specs(&["recovery=/tmp/recovery.key".into()]).unwrap();
+        let files = unlock_factor_files(&factors, &specs).unwrap();
+        assert_eq!(
+            files.get("recovery"),
+            Some(&PathBuf::from("/tmp/recovery.key"))
+        );
+
+        for item in [
+            "recovery",
+            "laptop-pw=/tmp/recovery.key",
+            "missing=/tmp/key",
+        ] {
+            let specs = parse_factor_specs(&[item.to_string()]).unwrap();
+            assert!(unlock_factor_files(&factors, &specs).is_err());
+        }
     }
 
     #[test]

@@ -24,6 +24,9 @@ The central design idea is:
   and attribute key/value pairs, all over decrypted in-memory entries.
 - **Layered key hierarchy** — MASTERKEYS → Master KEK → INTERNALMASTERKEY (IMK)
   → Vault Encryption Key (VEK) → encrypted entries.
+- **Reusable authentication factors** — password, file, Bluetooth and
+  fingerprint factors are vault-level entities with user-supplied unique
+  identifiers. Profiles reference existing factors instead of embedding them.
 - **Independent authentication profiles** — every enabled profile can recover
   the same IMK using OR logic; multiple functional factors within one profile
   use AND logic. Profiles also carry a user-supplied unique identifier for
@@ -34,7 +37,7 @@ The central design idea is:
 - **Secure IPC** — versioned, length-prefixed protocol over a
   permission-restricted Unix socket with peer-credential verification.
 - **CLI management** — initialize, run/control the daemon, manage entries,
-  profiles, and vault persistence.
+  factors, profiles, and vault persistence.
 - **Encrypted backup and restore**.
 
 ## Architecture at a glance
@@ -43,7 +46,9 @@ The central design idea is:
 MASTERKEYS ──Argon2id──> Master KEK ──AEAD──> wrapped IMK
                                               IMK ──AEAD──> wrapped VEK
                                               VEK ──AEAD──> encrypted entries
-Each profile: profile KEK (factor-derived) ──AEAD──> wrapped IMK
+Factor secret ──Argon2id──> factor key ──AEAD──> factor verifier
+Each profile: random profile KEK split n-of-n across functional factors;
+              profile KEK ──AEAD──> wrapped IMK
 ```
 
 The system is split into independent subsystems:
@@ -52,7 +57,7 @@ The system is split into independent subsystems:
 |---|---|
 | `crypto` | Key generation, KDFs, AEAD, key wrapping, secret sharing |
 | `vault` | Entries, encrypted container format, persistence |
-| `auth` | MASTERKEYS, profiles, authentication providers |
+| `auth` | MASTERKEYS, factors, profiles, authentication providers |
 | `daemon` | Process lifecycle, session state, locking |
 | `ipc` | Unix socket transport and versioned protocol |
 | `cli` | User-facing command interface |

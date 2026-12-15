@@ -48,7 +48,7 @@ manually.
 | Vault and persistence | 7 | 0 | 2 |
 | Authentication and profiles | 10 | 0 | 1 |
 | Daemon and session | 5 | 0 | 1 |
-| IPC and CLI | 5 | 1 | 1 |
+| IPC and CLI | 6 | 1 | 1 |
 | Testing and security validation | 4 | 1 | 3 |
 | Future extensions | 0 | 0 | 1 |
 
@@ -451,6 +451,24 @@ secret to stdout and diagnostics to stderr; `--socket` honored by all commands.
 **Implementation:** `prompt_secret` uses `rpassword` and returns `Zeroizing<String>`; passwords travel only inside IPC `Command` values, never as CLI arguments; `cmd_entry` `get` prints only the secret to stdout while status goes to stderr; `resolve_socket` honors `--socket`.
 **Tests:** No automated output/argument test; behavior verified manually.
 **Commit:** `73ceae3` (core implementation).
+
+### G54 — Graphical unlock password prompt ✅
+`secretd unlock` can obtain MASTERKEY and profile passwords through an
+in-process graphical dialog when a desktop session and GUI backend are
+available, while retaining terminal prompting.
+
+**Implementation:** `UnlockArgs.gui` and `prompt_unlock_secrets` in
+`src/cli/commands.rs`; an in-process `eframe`/`egui` password dialog masks input,
+collects all factors in one window, keeps secrets in `Zeroizing` memory, and
+returns them directly to the CLI. No external helper program is executed.
+`--gui` forces the dialog; when standard input is not a terminal the CLI tries
+the dialog before refusing non-interactive input.
+**Tests:** `src/cli/commands.rs::tests::gui_prompt_submits_secret`,
+`gui_prompt_advances_through_factors`, `gui_prompt_cancel_returns_none`,
+`gui_prompt_rejects_empty_secret`; manual Xvfb validation of MASTERKEY unlock,
+two-factor profile unlock, and cancel; manual `unlock --help`.
+**Commit:** `28ebd85` (core implementation).
+**References:** `REQUIREMENTS.md` §9, `DESIGN.md` §11.
 
 ---
 

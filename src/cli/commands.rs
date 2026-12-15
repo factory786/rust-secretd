@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::auth::factor::{FactorCredential, FactorInput, FactorKind, FactorSummary, PasswordMode};
 use crate::auth::profile::ProfileSummary;
@@ -504,175 +504,6 @@ pub(crate) fn gui_session_available() -> bool {
         || cfg!(target_os = "windows")
 }
 
-struct PasswordPromptApp {
-    prompts: Vec<String>,
-    passwords: Vec<String>,
-    active: usize,
-    sender: Option<std::sync::mpsc::Sender<Option<Vec<Zeroizing<String>>>>>,
-    focus_requested: bool,
-    submitted: bool,
-}
-
-impl PasswordPromptApp {
-    fn new(
-        prompts: Vec<String>,
-        sender: std::sync::mpsc::Sender<Option<Vec<Zeroizing<String>>>>,
-    ) -> Self {
-        let passwords = vec![String::new(); prompts.len()];
-        Self {
-            prompts,
-            passwords,
-            active: 0,
-            sender: Some(sender),
-            focus_requested: false,
-            submitted: false,
-        }
-    }
-
-    fn is_last(&self) -> bool {
-        self.active + 1 >= self.prompts.len()
-    }
-
-    fn submit(&mut self) {
-        if self.submitted || self.passwords[self.active].is_empty() {
-            return;
-        }
-        if !self.is_last() {
-            self.active += 1;
-            self.focus_requested = false;
-            return;
-        }
-        self.submitted = true;
-        let secrets = std::mem::take(&mut self.passwords)
-            .into_iter()
-            .map(Zeroizing::new)
-            .collect();
-        if let Some(sender) = self.sender.take() {
-            let _ = sender.send(Some(secrets));
-        }
-    }
-
-    fn cancel(&mut self) {
-        if self.submitted {
-            return;
-        }
-        self.submitted = true;
-        for password in &mut self.passwords {
-            password.zeroize();
-        }
-        if let Some(sender) = self.sender.take() {
-            let _ = sender.send(None);
-        }
-    }
-}
-
-impl Drop for PasswordPromptApp {
-    fn drop(&mut self) {
-        for password in &mut self.passwords {
-            password.zeroize();
-        }
-    }
-}
-
-impl eframe::App for PasswordPromptApp {
-    fn ui(&mut self, ui: &mut eframe::egui::Ui, _frame: &mut eframe::Frame) {
-        if self.submitted {
-            ui.ctx()
-                .send_viewport_cmd(eframe::egui::ViewportCommand::Close);
-            return;
-        }
-        let mut submit_clicked = false;
-        let mut cancel_clicked = false;
-        let frame = eframe::egui::Frame::new()
-            .fill(eframe::egui::Color32::from_black_alpha(180))
-            .inner_margin(eframe::egui::Margin::same(16))
-            .corner_radius(10.0);
-        eframe::egui::CentralPanel::default()
-            .frame(frame)
-            .show(ui, |ui| {
-                ui.heading("secretd");
-                if self.prompts.len() > 1 {
-                    ui.label(format!(
-                        "Factor {} of {}",
-                        self.active + 1,
-                        self.prompts.len()
-                    ));
-                }
-                ui.label(&self.prompts[self.active]);
-                let response = ui.add(
-                    eframe::egui::TextEdit::singleline(&mut self.passwords[self.active])
-                        .password(true)
-                        .hint_text("Password"),
-                );
-                if !self.focus_requested {
-                    response.request_focus();
-                    self.focus_requested = true;
-                }
-                let button = if self.is_last() { "Unlock" } else { "Next" };
-                ui.horizontal(|ui| {
-                    submit_clicked = ui
-                        .add_enabled(
-                            !self.passwords[self.active].is_empty(),
-                            eframe::egui::Button::new(button),
-                        )
-                        .clicked();
-                    cancel_clicked = ui.button("Cancel").clicked();
-                });
-            });
-        let enter = ui.input(|input| input.key_pressed(eframe::egui::Key::Enter));
-        let escape = ui.input(|input| input.key_pressed(eframe::egui::Key::Escape));
-        if submit_clicked || enter {
-            self.submit();
-        }
-        if cancel_clicked || escape {
-            self.cancel();
-        }
-        if self.submitted {
-            ui.ctx()
-                .send_viewport_cmd(eframe::egui::ViewportCommand::Close);
-        }
-    }
-}
-
-fn prompt_secrets_gui(prompts: &[String]) -> Result<Vec<Zeroizing<String>>, String> {
-    if prompts.is_empty() {
-        return Err("no password prompt requested".into());
-    }
-    if !gui_session_available() {
-        return Err("no graphical session available for password prompt".into());
-    }
-    let (sender, receiver) = std::sync::mpsc::channel();
-    let app = PasswordPromptApp::new(prompts.to_vec(), sender);
-    let options = eframe::NativeOptions {
-        viewport: crate::gui::overlay_viewport("secretd", [380.0, 170.0], false)
-            .with_always_on_top(),
-        centered: true,
-        ..Default::default()
-    };
-    crate::gui::focus_overlay_window("secretd");
-    eframe::run_native(
-        "secretd",
-        options,
-        Box::new(move |_creation_context| Ok(Box::new(app))),
-    )
-    .map_err(|error| format!("failed to open GUI password prompt: {error}"))?;
-    receiver
-        .try_recv()
-        .map_err(|_| "GUI password prompt closed without a result".to_string())?
-        .ok_or_else(|| "GUI password prompt was cancelled".to_string())
-}
-
-fn prompt_unlock_secrets(
-    prompts: &[String],
-    use_gui: bool,
-) -> Result<Vec<Zeroizing<String>>, String> {
-    if use_gui {
-        prompt_secrets_gui(prompts)
-    } else {
-        prompts.iter().map(|prompt| prompt_secret(prompt)).collect()
-    }
-}
-
 fn cmd_init(args: InitArgs) -> Result<(), String> {
     let path = resolve_vault(args.vault);
     if path.exists() {
@@ -862,7 +693,6 @@ fn read_factor_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
 fn factor_credentials(
     factors: &[FactorSummary],
     factor_files: &BTreeMap<String, PathBuf>,
-    use_gui: bool,
     skip_cached: bool,
 ) -> Result<Vec<FactorCredential>, String> {
     let mut password_factors = Vec::new();
@@ -903,7 +733,10 @@ fn factor_credentials(
     }
 
     if !prompts.is_empty() {
-        let secrets = prompt_unlock_secrets(&prompts, use_gui)?;
+        let secrets = prompts
+            .iter()
+            .map(|prompt| prompt_secret(prompt))
+            .collect::<Result<Vec<_>, _>>()?;
         for (factor, secret) in password_factors.iter().zip(secrets.iter()) {
             credentials.push(FactorCredential {
                 factor_id: factor.id.clone(),
@@ -915,19 +748,76 @@ fn factor_credentials(
     Ok(credentials)
 }
 
+fn select_unlock_gui(
+    mode: crate::config::UnlockGuiMode,
+    forced: bool,
+    gui_session: bool,
+    stdin_terminal: bool,
+) -> bool {
+    if forced {
+        return true;
+    }
+    if !gui_session {
+        return false;
+    }
+    match mode {
+        crate::config::UnlockGuiMode::Always => true,
+        crate::config::UnlockGuiMode::Auto => !stdin_terminal,
+        crate::config::UnlockGuiMode::Never => false,
+    }
+}
+
+fn unlock_gui_requested(args: &UnlockArgs) -> Result<bool, String> {
+    if args.gui {
+        return Ok(true);
+    }
+    Ok(select_unlock_gui(
+        crate::config::unlock_gui_mode()?,
+        false,
+        gui_session_available(),
+        io::stdin().is_terminal(),
+    ))
+}
+
 async fn cmd_unlock(args: UnlockArgs) -> Result<(), String> {
+    let use_gui = unlock_gui_requested(&args)?;
     let socket = resolve_socket(args.socket);
     let factor_specs = parse_factor_specs(&args.factor)?;
-    let use_gui = args.gui || !io::stdin().is_terminal();
-    let command = match (args.profile, args.profile_identifier) {
+    let profile_args = (args.profile, args.profile_identifier);
+
+    if use_gui {
+        let (profile_id, factor_files) = match profile_args {
+            (None, None) => {
+                if !factor_specs.is_empty() {
+                    return Err(
+                        "--factor is only valid with --profile or --profile-identifier".into(),
+                    );
+                }
+                (None, BTreeMap::new())
+            }
+            (profile, profile_identifier) => {
+                let profile = resolve_profile(&socket, profile, profile_identifier).await?;
+                if !profile.enabled {
+                    return Err(format!("profile '{}' is disabled", profile.identifier));
+                }
+                if !profile.factors.iter().any(|factor| factor.functional) {
+                    return Err("profile has no functional factors".into());
+                }
+                let factor_files = unlock_factor_files(&profile.factors, &factor_specs)?;
+                (Some(profile.id), factor_files)
+            }
+        };
+        crate::gui::run_unlock(socket, profile_id, factor_files)?;
+        eprintln!("unlocked");
+        return Ok(());
+    }
+
+    let command = match profile_args {
         (None, None) => {
             if !factor_specs.is_empty() {
                 return Err("--factor is only valid with --profile or --profile-identifier".into());
             }
-            let prompts = vec!["MASTERKEY: ".to_string()];
-            let password = prompt_unlock_secrets(&prompts, use_gui)?
-                .pop()
-                .ok_or_else(|| "no password prompt requested".to_string())?;
+            let password = prompt_secret("MASTERKEY: ")?;
             Command::Unlock(UnlockMethod::Master {
                 password: password.to_string(),
             })
@@ -935,7 +825,7 @@ async fn cmd_unlock(args: UnlockArgs) -> Result<(), String> {
         (profile, profile_identifier) => {
             let profile = resolve_profile(&socket, profile, profile_identifier).await?;
             let factor_files = unlock_factor_files(&profile.factors, &factor_specs)?;
-            let credentials = factor_credentials(&profile.factors, &factor_files, use_gui, false)?;
+            let credentials = factor_credentials(&profile.factors, &factor_files, false)?;
             if credentials.is_empty() {
                 return Err("profile has no functional factors".into());
             }
@@ -1322,7 +1212,7 @@ async fn cmd_profile(command: ProfileCmd) -> Result<(), String> {
                 return Err("profile requires at least one functional factor".into());
             }
             let factor_files = factor_file_paths(&specs);
-            let credentials = factor_credentials(&selected, &factor_files, false, true)?;
+            let credentials = factor_credentials(&selected, &factor_files, true)?;
             let factor_ids = selected.iter().map(|factor| factor.id.clone()).collect();
             match send(
                 &socket,
@@ -1522,22 +1412,6 @@ fn print_profiles(profiles: &[ProfileSummary]) {
 mod tests {
     use super::*;
 
-    fn prompt_app(
-        prompts: &[&str],
-    ) -> (
-        PasswordPromptApp,
-        std::sync::mpsc::Receiver<Option<Vec<Zeroizing<String>>>>,
-    ) {
-        let (sender, receiver) = std::sync::mpsc::channel();
-        (
-            PasswordPromptApp::new(
-                prompts.iter().map(|prompt| prompt.to_string()).collect(),
-                sender,
-            ),
-            receiver,
-        )
-    }
-
     fn factor_summary(identifier: &str, kind: FactorKind) -> FactorSummary {
         FactorSummary {
             id: format!("{identifier}-id"),
@@ -1550,6 +1424,22 @@ mod tests {
             cached: false,
             profile_count: 0,
         }
+    }
+
+    #[test]
+    fn unlock_gui_selection_honors_mode_and_force() {
+        use crate::config::UnlockGuiMode;
+        assert!(select_unlock_gui(UnlockGuiMode::Always, false, true, true));
+        assert!(!select_unlock_gui(
+            UnlockGuiMode::Always,
+            false,
+            false,
+            true
+        ));
+        assert!(!select_unlock_gui(UnlockGuiMode::Auto, false, true, true));
+        assert!(select_unlock_gui(UnlockGuiMode::Auto, false, true, false));
+        assert!(!select_unlock_gui(UnlockGuiMode::Never, false, true, false));
+        assert!(select_unlock_gui(UnlockGuiMode::Never, true, false, true));
     }
 
     #[test]
@@ -1609,63 +1499,5 @@ mod tests {
             let specs = parse_factor_specs(&[item.to_string()]).unwrap();
             assert!(unlock_factor_files(&factors, &specs).is_err());
         }
-    }
-
-    #[test]
-    fn gui_prompt_submits_secret() {
-        let (mut app, receiver) = prompt_app(&["MASTERKEY: "]);
-        app.passwords[0] = "s3cret".into();
-        app.submit();
-
-        let secrets = receiver.try_recv().unwrap().unwrap();
-        assert_eq!(secrets.len(), 1);
-        assert_eq!(secrets[0].as_str(), "s3cret");
-        assert!(app.passwords.is_empty());
-        assert!(app.submitted);
-
-        app.submit();
-        assert!(receiver.try_recv().is_err());
-    }
-
-    #[test]
-    fn gui_prompt_advances_through_factors() {
-        let (mut app, receiver) = prompt_app(&["Factor one: ", "Factor two: "]);
-        app.passwords[0] = "first".into();
-        app.submit();
-
-        assert_eq!(app.active, 1);
-        assert!(!app.submitted);
-        assert!(receiver.try_recv().is_err());
-
-        app.passwords[1] = "second".into();
-        app.submit();
-
-        let secrets = receiver.try_recv().unwrap().unwrap();
-        assert_eq!(secrets.len(), 2);
-        assert_eq!(secrets[0].as_str(), "first");
-        assert_eq!(secrets[1].as_str(), "second");
-        assert!(app.submitted);
-    }
-
-    #[test]
-    fn gui_prompt_cancel_returns_none() {
-        let (mut app, receiver) = prompt_app(&["Factor one: ", "Factor two: "]);
-        app.passwords[0] = "first".into();
-        app.passwords[1] = "second".into();
-        app.cancel();
-
-        assert!(receiver.try_recv().unwrap().is_none());
-        assert!(app.passwords.iter().all(String::is_empty));
-        assert!(app.submitted);
-    }
-
-    #[test]
-    fn gui_prompt_rejects_empty_secret() {
-        let (mut app, receiver) = prompt_app(&["MASTERKEY: "]);
-        app.submit();
-
-        assert!(receiver.try_recv().is_err());
-        assert!(!app.submitted);
-        assert_eq!(app.active, 0);
     }
 }

@@ -13,6 +13,12 @@ use crate::ipc::protocol::{Command, Request, ResponseData, StatusInfo, UnlockMet
 use crate::PROTOCOL_VERSION;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum GuiMode {
+    Manage,
+    Unlock,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Unlock,
     Factors,
@@ -160,6 +166,7 @@ struct GuiApp {
     status: Option<StatusInfo>,
     factors: Vec<FactorSummary>,
     profiles: Vec<ProfileSummary>,
+    mode: GuiMode,
     tab: Tab,
     notice: Option<Notice>,
     factor_form: FactorForm,
@@ -167,6 +174,8 @@ struct GuiApp {
     unlock_choice: Option<UnlockChoice>,
     master_password: String,
     unlock_credentials: BTreeMap<String, String>,
+    factor_paths: BTreeMap<String, PathBuf>,
+    result_sender: Option<std::sync::mpsc::Sender<Result<(), String>>>,
     pending_delete: Option<DeleteTarget>,
 }
 
@@ -175,6 +184,9 @@ impl Drop for GuiApp {
         self.master_password.zeroize();
         for secret in self.unlock_credentials.values_mut() {
             secret.zeroize();
+        }
+        if self.mode == GuiMode::Unlock {
+            self.finish(Err("GUI unlock was cancelled".into()));
         }
     }
 }
@@ -186,6 +198,7 @@ impl GuiApp {
             status: None,
             factors: Vec::new(),
             profiles: Vec::new(),
+            mode: GuiMode::Manage,
             tab: Tab::Unlock,
             notice: None,
             factor_form: FactorForm::default(),
@@ -193,10 +206,61 @@ impl GuiApp {
             unlock_choice: None,
             master_password: String::new(),
             unlock_credentials: BTreeMap::new(),
+            factor_paths: BTreeMap::new(),
+            result_sender: None,
             pending_delete: None,
         };
         app.refresh();
         app
+    }
+
+    fn new_unlock(
+        socket: PathBuf,
+        profile_id: Option<String>,
+        factor_paths: BTreeMap<String, PathBuf>,
+        result_sender: std::sync::mpsc::Sender<Result<(), String>>,
+    ) -> Result<Self, String> {
+        let mut app = Self {
+            socket,
+            status: None,
+            factors: Vec::new(),
+            profiles: Vec::new(),
+            mode: GuiMode::Unlock,
+            tab: Tab::Unlock,
+            notice: None,
+            factor_form: FactorForm::default(),
+            profile_form: ProfileForm::default(),
+            unlock_choice: None,
+            master_password: String::new(),
+            unlock_credentials: BTreeMap::new(),
+            factor_paths,
+            result_sender: Some(result_sender),
+            pending_delete: None,
+        };
+        app.refresh();
+        if app.status.is_none() {
+            return Err(app
+                .notice
+                .as_ref()
+                .map(|notice| notice.text.clone())
+                .unwrap_or_else(|| "daemon unavailable".into()));
+        }
+        if let Some(id) = profile_id {
+            let Some(profile) = app.profile_by_id(&id) else {
+                return Err(format!("profile '{id}' not found"));
+            };
+            if !profile.enabled {
+                return Err(format!("profile '{}' is disabled", profile.identifier));
+            }
+            app.select_profile(&id);
+        }
+        Ok(app)
+    }
+
+    fn finish(&mut self, result: Result<(), String>) {
+        if let Some(sender) = self.result_sender.take() {
+            let _ = sender.send(result);
+        }
     }
 
     fn send(&self, command: Command) -> Result<ResponseData, String> {
@@ -580,6 +644,25 @@ impl GuiApp {
         }
     }
 
+    fn select_profile(&mut self, id: &str) {
+        self.unlock_choice = Some(UnlockChoice::Profile(id.to_string()));
+        for secret in self.unlock_credentials.values_mut() {
+            secret.zeroize();
+        }
+        self.unlock_credentials.clear();
+        let Some(profile) = self.profile_by_id(id).cloned() else {
+            return;
+        };
+        for factor in profile.factors {
+            if factor.kind == FactorKind::File {
+                if let Some(path) = self.factor_paths.get(&factor.identifier) {
+                    self.unlock_credentials
+                        .insert(factor.id, path.display().to_string());
+                }
+            }
+        }
+    }
+
     fn unlock_master(&mut self) {
         if self.master_password.is_empty() {
             self.set_error("MASTERKEY password is required");
@@ -604,6 +687,24 @@ impl GuiApp {
             self.set_error("profile no longer exists");
             return;
         };
+        if !profile.enabled {
+            self.set_error(format!("profile '{}' is disabled", profile.identifier));
+            return;
+        }
+        for identifier in self.factor_paths.keys() {
+            let Some(factor) = profile
+                .factors
+                .iter()
+                .find(|factor| &factor.identifier == identifier)
+            else {
+                self.set_error(format!("factor '{identifier}' is not part of this profile"));
+                return;
+            };
+            if factor.kind != FactorKind::File {
+                self.set_error(format!("factor '{identifier}' is not a file factor"));
+                return;
+            }
+        }
         let mut credentials = Vec::new();
         for factor in &profile.factors {
             if !factor.functional {
@@ -765,8 +866,7 @@ impl GuiApp {
             ui.horizontal(|ui| {
                 if profile.enabled {
                     if ui.selectable_label(selected, label).clicked() {
-                        self.unlock_choice = Some(UnlockChoice::Profile(profile.id.clone()));
-                        self.unlock_credentials.clear();
+                        self.select_profile(&profile.id);
                     }
                 } else {
                     ui.add_enabled(
@@ -1203,6 +1303,12 @@ impl eframe::App for GuiApp {
 
 impl GuiApp {
     fn render_app(&mut self, ui: &mut egui::Ui) {
+        let unlock_only = self.mode == GuiMode::Unlock;
+        if unlock_only && self.status.as_ref().is_some_and(|status| status.unlocked) {
+            self.finish(Ok(()));
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
         let mut refresh = false;
         let mut close = false;
         ui.horizontal(|ui| {
@@ -1210,7 +1316,11 @@ impl GuiApp {
             if drag.drag_started() {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
             }
-            ui.heading("secretd");
+            ui.heading(if unlock_only {
+                "secretd unlock"
+            } else {
+                "secretd"
+            });
             if let Some(status) = &self.status {
                 ui.label(format!(
                     "{}  factors={}  profiles={}  entries={}",
@@ -1222,23 +1332,36 @@ impl GuiApp {
             if ui.button("Refresh").clicked() {
                 refresh = true;
             }
-            if ui.button("Exit").clicked() {
+            if ui
+                .button(if unlock_only { "Cancel" } else { "Exit" })
+                .clicked()
+            {
                 close = true;
             }
         });
         ui.separator();
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.tab, Tab::Unlock, "Unlock");
-            ui.selectable_value(&mut self.tab, Tab::Factors, "Factors");
-            ui.selectable_value(&mut self.tab, Tab::Profiles, "Profiles");
-        });
-        ui.separator();
+        if !unlock_only {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.tab, Tab::Unlock, "Unlock");
+                ui.selectable_value(&mut self.tab, Tab::Factors, "Factors");
+                ui.selectable_value(&mut self.tab, Tab::Profiles, "Profiles");
+            });
+            ui.separator();
+        }
         match self.tab {
             Tab::Unlock => self.render_unlock(ui),
             Tab::Factors => self.render_factors(ui),
             Tab::Profiles => self.render_profiles(ui),
         }
-        self.render_delete_confirmation(ui);
+        if unlock_only {
+            if self.status.as_ref().is_some_and(|status| status.unlocked) {
+                self.finish(Ok(()));
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
+            }
+        } else {
+            self.render_delete_confirmation(ui);
+        }
         if let Some(notice) = &self.notice {
             ui.separator();
             let color = if notice.error {
@@ -1250,8 +1373,16 @@ impl GuiApp {
         }
         if refresh {
             self.refresh();
+            if unlock_only && self.status.as_ref().is_some_and(|status| status.unlocked) {
+                self.finish(Ok(()));
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
+            }
         }
         if close {
+            if unlock_only {
+                self.finish(Err("GUI unlock was cancelled".into()));
+            }
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
@@ -1361,6 +1492,35 @@ pub(crate) fn focus_overlay_window(title: &str) {
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn focus_overlay_window(_title: &str) {}
 
+/// Start the standalone unlock view used by `unlock --gui`.
+pub fn run_unlock(
+    socket: PathBuf,
+    profile_id: Option<String>,
+    factor_paths: BTreeMap<String, PathBuf>,
+) -> Result<(), String> {
+    if !crate::cli::commands::gui_session_available() {
+        return Err("no graphical session available for unlock".into());
+    }
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let app = GuiApp::new_unlock(socket, profile_id, factor_paths, sender)?;
+    let options = eframe::NativeOptions {
+        viewport: overlay_viewport("secretd unlock", [760.0, 640.0], true)
+            .with_min_inner_size([560.0, 420.0]),
+        centered: true,
+        ..Default::default()
+    };
+    focus_overlay_window("secretd unlock");
+    eframe::run_native(
+        "secretd unlock",
+        options,
+        Box::new(move |_creation_context| Ok(Box::new(app))),
+    )
+    .map_err(|error| format!("failed to open GUI unlock: {error}"))?;
+    receiver
+        .try_recv()
+        .map_err(|_| "GUI unlock closed without a result".to_string())?
+}
+
 /// Start the general graphical client.
 pub fn run(socket: Option<PathBuf>) -> Result<(), String> {
     if !crate::cli::commands::gui_session_available() {
@@ -1392,6 +1552,18 @@ mod tests {
         let app = GuiApp::new(PathBuf::from("/nonexistent/secretd.sock"));
         assert!(app.status.is_none());
         assert!(app.notice.as_ref().is_some_and(|notice| notice.error));
+    }
+
+    #[test]
+    fn unlock_app_requires_daemon() {
+        let (sender, _receiver) = std::sync::mpsc::channel();
+        let result = GuiApp::new_unlock(
+            PathBuf::from("/nonexistent/secretd.sock"),
+            None,
+            BTreeMap::new(),
+            sender,
+        );
+        assert!(result.is_err());
     }
 
     #[test]

@@ -445,7 +445,7 @@ secret to stdout and diagnostics to stderr; `--socket` honored by all commands.
 **Tests:** No automated output/argument test; behavior verified manually.
 **Commit:** `73ceae3` (core implementation).
 
-### G54 — Graphical unlock password prompt ✅
+### G54 — Graphical unlock password prompt ✅ (superseded by G59)
 `secretd unlock` can obtain MASTERKEY and profile passwords through an
 in-process graphical dialog when a desktop session and GUI backend are
 available, while retaining terminal prompting.
@@ -460,6 +460,9 @@ the dialog before refusing non-interactive input.
 `gui_prompt_advances_through_factors`, `gui_prompt_cancel_returns_none`,
 `gui_prompt_rejects_empty_secret`; manual Xvfb validation of MASTERKEY unlock,
 two-factor profile unlock, and cancel; manual `unlock --help`.
+
+**Superseded:** G59 replaces the separate password dialog with the standalone
+unlock view. The old dialog and its tests were removed.
 **Commit:** `28ebd85` (core implementation).
 **References:** `REQUIREMENTS.md` §9, `DESIGN.md` §11.
 
@@ -597,6 +600,37 @@ windows, profile creation/editing, and MASTERKEY entry through the password
 prompt. Compositor transparency is not automated.
 
 **Commit:** `9428af1` (feature branch `feature/G57-G58-unlock-window-gui`).
+
+---
+
+### G59 — Standalone unlock GUI and configurable GUI launch ✅
+
+`secretd unlock --gui` uses the same unlock view as the management GUI in a
+single standalone window. Automatic GUI selection for `unlock` is user
+configurable: `always` (default on a graphical desktop), `auto` (previous
+behavior), or `never`.
+
+**Implementation:** `src/gui.rs` adds `GuiMode::Unlock`, `GuiApp::new_unlock`,
+and `run_unlock`. The standalone view renders the existing unlock controls
+without management tabs, preselects `--profile`/`--profile-identifier`, prefills
+file-factor paths from `--factor`, reports success through a channel after the
+daemon reports the vault unlocked, and reports cancellation when the window is
+closed. The obsolete separate password-prompt GUI was removed from
+`src/cli/commands.rs`. `src/config.rs` reads `unlock_gui` from
+`$SECRETD_CONFIG`, `$XDG_CONFIG_HOME/secretd/config`, or
+`$HOME/.config/secretd/config`; `SECRETD_UNLOCK_GUI` overrides the file. The
+default is `always`, with `auto` preserving the previous TTY/non-TTY behavior
+and `never` disabling automatic GUI use. `unlock` falls back to terminal
+prompting when no graphical session is available.
+
+**Tests:** `unlock_gui_selection_honors_mode_and_force`, the `config` parser
+tests, `unlock_app_requires_daemon`, `cargo fmt --check`, `cargo check`,
+`cargo clippy --all-targets --all-features`, and `cargo test`. Manual Xvfb
+validation covered default GUI launch from a TTY, `--profile-identifier`
+preselection, `--factor` file-path prefill, MASTERKEY and profile unlock, and
+cancel reporting.
+
+**Commit:** `4c43cac` (feature branch `feature/G59-unlock-gui-config`).
 
 ---
 

@@ -1,11 +1,13 @@
-use std::collections::BTreeMap;
-use std::io::{self, IsTerminal};
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::auth::profile::{FactorKind, ProfileSummary};
+use crate::auth::factor::{FactorCredential, FactorInput, FactorKind, FactorSummary, PasswordMode};
+use crate::auth::profile::ProfileSummary;
 use crate::crypto::random_bytes;
 use crate::ipc::client;
 use crate::ipc::protocol::{Command, Request, ResponseData, StatusInfo, UnlockMethod};
@@ -47,6 +49,11 @@ pub enum Commands {
     Entry {
         #[command(subcommand)]
         command: EntryCmd,
+    },
+    /// Authentication factor operations.
+    Factor {
+        #[command(subcommand)]
+        command: FactorCmd,
     },
     /// Authentication profile operations.
     Profile {
@@ -98,6 +105,9 @@ pub struct UnlockArgs {
     /// Use a graphical password dialog instead of the terminal.
     #[arg(long)]
     pub gui: bool,
+    /// File factor path as IDENTIFIER=PATH; repeat for multiple file factors.
+    #[arg(long = "factor-file", value_name = "IDENTIFIER=PATH")]
+    pub factor_file: Vec<String>,
 }
 
 #[derive(Subcommand)]
@@ -212,9 +222,78 @@ pub struct EntrySearchArgs {
 }
 
 #[derive(Subcommand)]
+pub enum FactorCmd {
+    Add(FactorAddArgs),
+    Edit(FactorEditArgs),
+    Delete(FactorRefArgs),
+    List(SocketArgs),
+}
+
+#[derive(Args)]
+pub struct FactorAddArgs {
+    #[arg(long)]
+    pub socket: Option<PathBuf>,
+    /// User-supplied identifier, unique within the vault.
+    #[arg(long)]
+    pub identifier: String,
+    #[arg(long)]
+    pub name: String,
+    #[arg(long, default_value = "")]
+    pub description: String,
+    #[arg(long, value_enum)]
+    pub kind: FactorKindArg,
+    /// Password retention mode (password factors only).
+    #[arg(long, value_enum)]
+    pub password_mode: Option<PasswordModeArg>,
+    /// File whose content protects a file factor.
+    #[arg(long)]
+    pub file: Option<PathBuf>,
+}
+
+#[derive(Args)]
+pub struct FactorEditArgs {
+    #[arg(long)]
+    pub socket: Option<PathBuf>,
+    /// System-generated factor id.
+    pub id: Option<String>,
+    /// Locate the factor by its user-supplied identifier.
+    #[arg(long)]
+    pub identifier: Option<String>,
+    /// Replace the user-supplied identifier.
+    #[arg(long = "new-identifier")]
+    pub new_identifier: Option<String>,
+    #[arg(long)]
+    pub name: Option<String>,
+    #[arg(long)]
+    pub description: Option<String>,
+    /// Replace the password retention mode.
+    #[arg(long, value_enum)]
+    pub password_mode: Option<PasswordModeArg>,
+    /// Change a password factor's password.
+    #[arg(long)]
+    pub password: bool,
+    /// Current file for a file-factor secret change.
+    #[arg(long)]
+    pub old_file: Option<PathBuf>,
+    /// New file for a file-factor secret change.
+    #[arg(long)]
+    pub new_file: Option<PathBuf>,
+}
+
+#[derive(Args)]
+pub struct FactorRefArgs {
+    #[arg(long)]
+    pub socket: Option<PathBuf>,
+    /// System-generated factor id.
+    pub id: Option<String>,
+    /// Locate the factor by its user-supplied identifier.
+    #[arg(long)]
+    pub identifier: Option<String>,
+}
+
+#[derive(Subcommand)]
 pub enum ProfileCmd {
     Add(ProfileAddArgs),
-    ChangePassword(ProfileChangePasswordArgs),
     Delete(ProfileRefArgs),
     Enable(ProfileRefArgs),
     Disable(ProfileRefArgs),
@@ -232,19 +311,19 @@ pub struct ProfileAddArgs {
     pub name: String,
     #[arg(long, default_value = "")]
     pub description: String,
-    /// Authentication factor type; repeat for multiple factors.
-    #[arg(long = "factor", value_enum)]
-    pub factor: Vec<FactorKindArg>,
-    /// Number of password factors (shorthand for repeated --factor password).
-    #[arg(long)]
-    pub factors: Option<usize>,
+    /// Factor identifier; repeat for multiple factors.
+    #[arg(long = "factor", value_name = "IDENTIFIER")]
+    pub factor: Vec<String>,
+    /// File factor path as IDENTIFIER=PATH; repeat for multiple file factors.
+    #[arg(long = "factor-file", value_name = "IDENTIFIER=PATH")]
+    pub factor_file: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
 pub enum FactorKindArg {
     Password,
+    File,
     Bluetooth,
-    Fido,
     Fingerprint,
 }
 
@@ -252,26 +331,30 @@ impl From<FactorKindArg> for FactorKind {
     fn from(value: FactorKindArg) -> Self {
         match value {
             FactorKindArg::Password => FactorKind::Password,
+            FactorKindArg::File => FactorKind::File,
             FactorKindArg::Bluetooth => FactorKind::Bluetooth,
-            FactorKindArg::Fido => FactorKind::Fido,
             FactorKindArg::Fingerprint => FactorKind::Fingerprint,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+pub enum PasswordModeArg {
+    Retained,
+    Session,
+}
+
+impl From<PasswordModeArg> for PasswordMode {
+    fn from(value: PasswordModeArg) -> Self {
+        match value {
+            PasswordModeArg::Retained => PasswordMode::Retained,
+            PasswordModeArg::Session => PasswordMode::Session,
         }
     }
 }
 
 #[derive(Args)]
 pub struct ProfileRefArgs {
-    #[arg(long)]
-    pub socket: Option<PathBuf>,
-    /// System-generated profile id.
-    pub id: Option<String>,
-    /// Locate the profile by its user-supplied identifier.
-    #[arg(long)]
-    pub identifier: Option<String>,
-}
-
-#[derive(Args)]
-pub struct ProfileChangePasswordArgs {
     #[arg(long)]
     pub socket: Option<PathBuf>,
     /// System-generated profile id.
@@ -302,6 +385,7 @@ pub async fn run(cli: Cli) -> Result<(), String> {
         Commands::Status(args) => cmd_status(args).await,
         Commands::Vault { command } => cmd_vault(command).await,
         Commands::Entry { command } => cmd_entry(command).await,
+        Commands::Factor { command } => cmd_factor(command).await,
         Commands::Profile { command } => cmd_profile(command).await,
     }
 }
@@ -584,7 +668,7 @@ async fn resolve_profile(
     socket: &Path,
     id: Option<String>,
     identifier: Option<String>,
-) -> Result<(String, usize), String> {
+) -> Result<ProfileSummary, String> {
     if id.is_some() && identifier.is_some() {
         return Err("provide either --profile or --profile-identifier, not both".into());
     }
@@ -594,29 +678,149 @@ async fn resolve_profile(
     };
     match (id, identifier) {
         (Some(id), None) => profiles
-            .iter()
+            .into_iter()
             .find(|profile| profile.id == id)
-            .map(|profile| (profile.id.clone(), functional_factor_count(profile)))
             .ok_or_else(|| format!("profile '{id}' not found")),
         (None, Some(identifier)) => profiles
-            .iter()
+            .into_iter()
             .find(|profile| profile.identifier == identifier)
-            .map(|profile| (profile.id.clone(), functional_factor_count(profile)))
             .ok_or_else(|| format!("profile '{identifier}' not found")),
         _ => Err("no profile selected".into()),
     }
 }
 
-fn functional_factor_count(profile: &ProfileSummary) -> usize {
-    profile
-        .factors
-        .iter()
-        .filter(|factor| factor.functional)
-        .count()
+async fn list_factors(socket: &Path) -> Result<Vec<FactorSummary>, String> {
+    match send(socket, Command::FactorList).await? {
+        ResponseData::Factors(factors) => Ok(factors),
+        _ => Err("unexpected response from daemon".into()),
+    }
+}
+
+async fn resolve_factor(
+    socket: &Path,
+    id: Option<String>,
+    identifier: Option<String>,
+) -> Result<FactorSummary, String> {
+    if id.is_some() && identifier.is_some() {
+        return Err("provide either factor id or --identifier, not both".into());
+    }
+    let factors = list_factors(socket).await?;
+    match (id, identifier) {
+        (Some(id), None) => factors
+            .into_iter()
+            .find(|factor| factor.id == id)
+            .ok_or_else(|| format!("factor '{id}' not found")),
+        (None, Some(identifier)) => factors
+            .into_iter()
+            .find(|factor| factor.identifier == identifier)
+            .ok_or_else(|| format!("factor '{identifier}' not found")),
+        _ => Err("provide factor id or --identifier".into()),
+    }
+}
+
+fn prompt_text(prompt: &str) -> Result<String, String> {
+    if !io::stdin().is_terminal() {
+        return Err(format!(
+            "cannot prompt for '{prompt}' without a TTY; supply --factor-file IDENTIFIER=PATH"
+        ));
+    }
+    print!("{prompt}");
+    io::stdout()
+        .flush()
+        .map_err(|error| format!("failed to write prompt: {error}"))?;
+    let mut line = String::new();
+    io::stdin()
+        .read_line(&mut line)
+        .map_err(|error| format!("failed to read input: {error}"))?;
+    Ok(line.trim_end_matches(['\r', '\n']).to_string())
+}
+
+fn parse_factor_files(items: &[String]) -> Result<BTreeMap<String, PathBuf>, String> {
+    let mut files = BTreeMap::new();
+    for item in items {
+        let (identifier, path) = item
+            .split_once('=')
+            .ok_or_else(|| format!("factor file '{item}' must be IDENTIFIER=PATH"))?;
+        if identifier.is_empty() || path.is_empty() {
+            return Err(format!("factor file '{item}' must be IDENTIFIER=PATH"));
+        }
+        if files
+            .insert(identifier.to_string(), PathBuf::from(path))
+            .is_some()
+        {
+            return Err(format!(
+                "factor file for '{identifier}' supplied more than once"
+            ));
+        }
+    }
+    Ok(files)
+}
+
+fn read_factor_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
+    fs::read(path)
+        .map(Zeroizing::new)
+        .map_err(|error| format!("failed to read factor file {}: {error}", path.display()))
+}
+
+fn factor_credentials(
+    factors: &[FactorSummary],
+    factor_files: &BTreeMap<String, PathBuf>,
+    use_gui: bool,
+    skip_cached: bool,
+) -> Result<Vec<FactorCredential>, String> {
+    let mut password_factors = Vec::new();
+    let mut prompts = Vec::new();
+    let mut credentials = Vec::new();
+
+    for factor in factors {
+        if !factor.functional {
+            continue;
+        }
+        match factor.kind {
+            FactorKind::Password => {
+                if skip_cached
+                    && factor.password_mode == Some(PasswordMode::Retained)
+                    && factor.cached
+                {
+                    continue;
+                }
+                password_factors.push(factor);
+                prompts.push(format!("Password for factor '{}': ", factor.identifier));
+            }
+            FactorKind::File => {
+                let path = match factor_files.get(&factor.identifier) {
+                    Some(path) => path.clone(),
+                    None => PathBuf::from(prompt_text(&format!(
+                        "File path for factor '{}': ",
+                        factor.identifier
+                    ))?),
+                };
+                let secret = read_factor_file(&path)?;
+                credentials.push(FactorCredential {
+                    factor_id: factor.id.clone(),
+                    secret: secret.to_vec(),
+                });
+            }
+            FactorKind::Bluetooth | FactorKind::Fingerprint => {}
+        }
+    }
+
+    if !prompts.is_empty() {
+        let secrets = prompt_unlock_secrets(&prompts, use_gui)?;
+        for (factor, secret) in password_factors.iter().zip(secrets.iter()) {
+            credentials.push(FactorCredential {
+                factor_id: factor.id.clone(),
+                secret: secret.as_bytes().to_vec(),
+            });
+        }
+    }
+
+    Ok(credentials)
 }
 
 async fn cmd_unlock(args: UnlockArgs) -> Result<(), String> {
     let socket = resolve_socket(args.socket);
+    let factor_files = parse_factor_files(&args.factor_file)?;
     let use_gui = args.gui || !io::stdin().is_terminal();
     let command = match (args.profile, args.profile_identifier) {
         (None, None) => {
@@ -629,21 +833,15 @@ async fn cmd_unlock(args: UnlockArgs) -> Result<(), String> {
             })
         }
         (profile, profile_identifier) => {
-            let (id, factors) = resolve_profile(&socket, profile, profile_identifier).await?;
-            let prompts = (0..factors)
-                .map(|index| {
-                    if factors == 1 {
-                        "Profile password: ".to_string()
-                    } else {
-                        format!("Profile factor {} password: ", index + 1)
-                    }
-                })
-                .collect::<Vec<_>>();
-            let credentials = prompt_unlock_secrets(&prompts, use_gui)?
-                .into_iter()
-                .map(|secret| secret.to_string())
-                .collect();
-            Command::Unlock(UnlockMethod::Profile { id, credentials })
+            let profile = resolve_profile(&socket, profile, profile_identifier).await?;
+            let credentials = factor_credentials(&profile.factors, &factor_files, use_gui, false)?;
+            if credentials.is_empty() {
+                return Err("profile has no functional factors".into());
+            }
+            Command::Unlock(UnlockMethod::Profile {
+                id: profile.id,
+                credentials,
+            })
         }
     };
     match send(&socket, command).await? {
@@ -845,50 +1043,190 @@ async fn cmd_entry(command: EntryCmd) -> Result<(), String> {
     }
 }
 
+async fn cmd_factor(command: FactorCmd) -> Result<(), String> {
+    match command {
+        FactorCmd::Add(args) => {
+            let socket = resolve_socket(args.socket);
+            let kind: FactorKind = args.kind.into();
+            let mut secret = None;
+            let password_mode = match kind {
+                FactorKind::Password => {
+                    if args.file.is_some() {
+                        return Err("--file is only valid for file factors".into());
+                    }
+                    let mode = args
+                        .password_mode
+                        .unwrap_or(PasswordModeArg::Session)
+                        .into();
+                    let password = prompt_secret("New factor password: ")?;
+                    let confirm = prompt_secret("Confirm factor password: ")?;
+                    if password.as_str() != confirm.as_str() {
+                        return Err("passwords do not match".into());
+                    }
+                    if password.is_empty() {
+                        return Err("factor password must not be empty".into());
+                    }
+                    secret = Some(password.as_bytes().to_vec());
+                    Some(mode)
+                }
+                FactorKind::File => {
+                    if args.password_mode.is_some() {
+                        return Err("--password-mode is only valid for password factors".into());
+                    }
+                    let path = args
+                        .file
+                        .ok_or_else(|| "--file is required for file factors".to_string())?;
+                    secret = Some(read_factor_file(&path)?.to_vec());
+                    None
+                }
+                FactorKind::Bluetooth | FactorKind::Fingerprint => {
+                    if args.file.is_some() || args.password_mode.is_some() {
+                        return Err(
+                            "this factor type does not accept a file or password mode".into()
+                        );
+                    }
+                    None
+                }
+            };
+            let input = FactorInput {
+                identifier: args.identifier,
+                name: args.name,
+                description: args.description,
+                kind,
+                password_mode,
+            };
+            match send(&socket, Command::FactorAdd { input, secret }).await? {
+                ResponseData::FactorId(id) => {
+                    println!("{id}");
+                    Ok(())
+                }
+                _ => Err("unexpected response from daemon".into()),
+            }
+        }
+        FactorCmd::Edit(args) => {
+            let socket = resolve_socket(args.socket);
+            let factor = resolve_factor(&socket, args.id, args.identifier).await?;
+            let mut old_secret = None;
+            let mut new_secret = None;
+
+            if args.password {
+                if factor.kind != FactorKind::Password {
+                    return Err("--password is only valid for password factors".into());
+                }
+                let old = prompt_secret("Current factor password: ")?;
+                let new = prompt_secret("New factor password: ")?;
+                let confirm = prompt_secret("Confirm new factor password: ")?;
+                if new.as_str() != confirm.as_str() {
+                    return Err("passwords do not match".into());
+                }
+                if new.is_empty() {
+                    return Err("factor password must not be empty".into());
+                }
+                old_secret = Some(old.as_bytes().to_vec());
+                new_secret = Some(new.as_bytes().to_vec());
+            }
+
+            match (args.old_file, args.new_file) {
+                (Some(old), Some(new)) => {
+                    if factor.kind != FactorKind::File {
+                        return Err("--old-file/--new-file are only valid for file factors".into());
+                    }
+                    if args.password {
+                        return Err(
+                            "choose either --password or --old-file/--new-file, not both".into(),
+                        );
+                    }
+                    old_secret = Some(read_factor_file(&old)?.to_vec());
+                    new_secret = Some(read_factor_file(&new)?.to_vec());
+                }
+                (None, None) => {}
+                _ => return Err("--old-file and --new-file must be provided together".into()),
+            }
+
+            if args.new_identifier.is_none()
+                && args.name.is_none()
+                && args.description.is_none()
+                && args.password_mode.is_none()
+                && old_secret.is_none()
+            {
+                return Err("no factor changes requested".into());
+            }
+
+            let command = Command::FactorEdit {
+                id: factor.id,
+                identifier: args.new_identifier,
+                name: args.name,
+                description: args.description,
+                password_mode: args.password_mode.map(Into::into),
+                old_secret,
+                new_secret,
+            };
+            cmd_simple(
+                SocketArgs {
+                    socket: Some(socket),
+                },
+                command,
+            )
+            .await
+        }
+        FactorCmd::Delete(args) => {
+            let socket = resolve_socket(args.socket);
+            let factor = resolve_factor(&socket, args.id, args.identifier).await?;
+            cmd_simple(
+                SocketArgs {
+                    socket: Some(socket),
+                },
+                Command::FactorDelete { id: factor.id },
+            )
+            .await
+        }
+        FactorCmd::List(args) => {
+            let socket = resolve_socket(args.socket);
+            match send(&socket, Command::FactorList).await? {
+                ResponseData::Factors(list) => {
+                    print_factors(&list);
+                    Ok(())
+                }
+                _ => Err("unexpected response from daemon".into()),
+            }
+        }
+    }
+}
+
 async fn cmd_profile(command: ProfileCmd) -> Result<(), String> {
     match command {
         ProfileCmd::Add(args) => {
             let socket = resolve_socket(args.socket);
-            let kinds = if args.factor.is_empty() {
-                vec![FactorKind::Password; args.factors.unwrap_or(1).max(1)]
-            } else {
-                if args.factors.is_some() {
-                    return Err("provide either --factor or --factors, not both".into());
-                }
-                args.factor
-                    .into_iter()
-                    .map(FactorKind::from)
-                    .collect::<Vec<_>>()
-            };
-            let password_count = kinds.iter().filter(|kind| kind.is_functional()).count();
-            if password_count == 0 {
-                return Err("at least one password factor is required".into());
+            if args.factor.is_empty() {
+                return Err("provide at least one --factor IDENTIFIER".into());
             }
-            let mut passwords = Vec::with_capacity(password_count);
-            for index in 0..password_count {
-                let prompt = if password_count == 1 {
-                    "New profile password: ".to_string()
-                } else {
-                    format!("Password for password factor {}: ", index + 1)
-                };
-                let password = prompt_secret(&prompt)?;
-                let confirm = prompt_secret("Confirm password: ")?;
-                if password.as_str() != confirm.as_str() {
-                    return Err("passwords do not match".into());
+            let available = list_factors(&socket).await?;
+            let mut selected = Vec::with_capacity(args.factor.len());
+            let mut seen = HashSet::new();
+            for identifier in &args.factor {
+                let factor = available
+                    .iter()
+                    .find(|factor| &factor.identifier == identifier)
+                    .ok_or_else(|| format!("factor '{identifier}' not found"))?;
+                if !seen.insert(factor.id.clone()) {
+                    return Err(format!("factor '{identifier}' supplied more than once"));
                 }
-                if password.is_empty() {
-                    return Err("profile password must not be empty".into());
-                }
-                passwords.push(password.to_string());
+                selected.push(factor.clone());
             }
+            if !selected.iter().any(|factor| factor.functional) {
+                return Err("profile requires at least one functional factor".into());
+            }
+            let factor_files = parse_factor_files(&args.factor_file)?;
+            let credentials = factor_credentials(&selected, &factor_files, false, true)?;
+            let factor_ids = selected.iter().map(|factor| factor.id.clone()).collect();
             match send(
                 &socket,
                 Command::ProfileAdd {
                     identifier: args.identifier,
                     name: args.name,
                     description: args.description,
-                    factors: kinds,
-                    passwords,
+                    factor_ids,
+                    credentials,
                 },
             )
             .await?
@@ -899,40 +1237,6 @@ async fn cmd_profile(command: ProfileCmd) -> Result<(), String> {
                 }
                 _ => Err("unexpected response from daemon".into()),
             }
-        }
-        ProfileCmd::ChangePassword(args) => {
-            let socket = resolve_socket(args.socket);
-            let locator = resource_locator("a profile", args.id, args.identifier)?;
-            let old = prompt_secret("Current profile password: ")?;
-            let new = prompt_secret("New profile password: ")?;
-            let confirm = prompt_secret("Confirm new profile password: ")?;
-            if new.as_str() != confirm.as_str() {
-                return Err("passwords do not match".into());
-            }
-            if new.is_empty() {
-                return Err("profile password must not be empty".into());
-            }
-            let command = match locator {
-                ResourceLocator::Id(id) => Command::ProfileChangePassword {
-                    id,
-                    old_password: old.to_string(),
-                    new_password: new.to_string(),
-                },
-                ResourceLocator::Identifier(identifier) => {
-                    Command::ProfileChangePasswordByIdentifier {
-                        identifier,
-                        old_password: old.to_string(),
-                        new_password: new.to_string(),
-                    }
-                }
-            };
-            cmd_simple(
-                SocketArgs {
-                    socket: Some(socket),
-                },
-                command,
-            )
-            .await
         }
         ProfileCmd::Delete(args) => {
             let locator = resource_locator("a profile", args.id, args.identifier)?;
@@ -1017,6 +1321,7 @@ fn path_string(path: &Path) -> Result<String, String> {
 
 fn print_status(info: &StatusInfo) {
     println!("state: {}", info.vault_state);
+    println!("factors: {}", info.factors);
     println!("profiles: {}", info.profiles);
     println!("entries: {}", info.entries);
     println!("session_ttl_secs: {}", info.session_ttl_secs);
@@ -1031,6 +1336,26 @@ fn print_entries(entries: &[EntrySummary]) {
     }
 }
 
+fn print_factors(factors: &[FactorSummary]) {
+    for factor in factors {
+        let mode = factor
+            .password_mode
+            .map(|mode| mode.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        println!(
+            "{}\t{}\t{}\tmode={}\tfunctional={}\tcached={}\tprofiles={}\t{}",
+            factor.id,
+            factor.identifier,
+            factor.kind,
+            mode,
+            factor.functional,
+            factor.cached,
+            factor.profile_count,
+            factor.name
+        );
+    }
+}
+
 fn print_profiles(profiles: &[ProfileSummary]) {
     for profile in profiles {
         let factors = profile
@@ -1038,9 +1363,9 @@ fn print_profiles(profiles: &[ProfileSummary]) {
             .iter()
             .map(|factor| {
                 if factor.functional {
-                    factor.kind.to_string()
+                    format!("{}:{}", factor.identifier, factor.kind)
                 } else {
-                    format!("{}(dummy)", factor.kind)
+                    format!("{}:{}(non-functional)", factor.identifier, factor.kind)
                 }
             })
             .collect::<Vec<_>>()

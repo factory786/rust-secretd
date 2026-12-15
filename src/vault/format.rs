@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::auth::factor::Factor;
 use crate::auth::master::MasterWrapper;
 use crate::auth::profile::Profile;
 use crate::crypto::key_wrapping::WrappedKey;
@@ -22,6 +23,7 @@ pub struct VaultFile {
     pub vault_id: [u8; 16],
     pub master: MasterWrapper,
     pub wrapped_vek: WrappedKey,
+    pub factors: Vec<Factor>,
     pub profiles: Vec<Profile>,
     pub entries: Vec<EncryptedEntry>,
 }

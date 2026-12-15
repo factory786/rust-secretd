@@ -7,6 +7,7 @@ use tokio::net::UnixStream;
 use tokio::sync::watch;
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::auth::FactorUpdate;
 use crate::ipc::protocol::{
     Command, ProtocolError, Request, Response, ResponseData, StatusInfo, UnlockMethod,
 };
@@ -178,6 +179,7 @@ fn handle_command(
     let status = |st: &DaemonState| StatusInfo {
         vault_state: st.vault_state().label().to_string(),
         unlocked: st.vault.is_unlocked(),
+        factors: st.vault.factor_count(),
         profiles: st.vault.profile_count(),
         entries: st.vault.entry_count(),
         session_ttl_secs: st.session.session_ttl.as_secs(),
@@ -199,7 +201,7 @@ fn handle_command(
                     let mut credentials = credentials;
                     let result = st.vault.unlock_profile(&id, &credentials);
                     for credential in credentials.iter_mut() {
-                        credential.zeroize();
+                        credential.secret.zeroize();
                     }
                     result
                 }
@@ -303,55 +305,77 @@ fn handle_command(
             Ok(ResponseData::Entries(results))
         }
 
+        Command::FactorAdd { input, secret } => {
+            let mut secret = secret;
+            let result = st.vault.add_factor(input, secret.as_deref());
+            if let Some(secret) = secret.as_mut() {
+                secret.zeroize();
+            }
+            let id = result.map_err(|e| map_vault_error(&e))?;
+            st.session.touch();
+            Ok(ResponseData::FactorId(id))
+        }
+
+        Command::FactorEdit {
+            id,
+            identifier,
+            name,
+            description,
+            password_mode,
+            old_secret,
+            new_secret,
+        } => {
+            let mut old_secret = old_secret;
+            let mut new_secret = new_secret;
+            let result = st.vault.update_factor(
+                &id,
+                FactorUpdate {
+                    identifier,
+                    name,
+                    description,
+                    password_mode,
+                    old_secret: old_secret.as_deref(),
+                    new_secret: new_secret.as_deref(),
+                },
+            );
+            if let Some(secret) = old_secret.as_mut() {
+                secret.zeroize();
+            }
+            if let Some(secret) = new_secret.as_mut() {
+                secret.zeroize();
+            }
+            result.map_err(|e| map_vault_error(&e))?;
+            st.session.touch();
+            Ok(ResponseData::Ok)
+        }
+
+        Command::FactorDelete { id } => {
+            st.vault
+                .delete_factor(&id)
+                .map_err(|e| map_vault_error(&e))?;
+            st.session.touch();
+            Ok(ResponseData::Ok)
+        }
+
+        Command::FactorList => Ok(ResponseData::Factors(st.vault.list_factors())),
+
         Command::ProfileAdd {
             identifier,
             name,
             description,
-            factors,
-            passwords,
+            factor_ids,
+            credentials,
         } => {
-            let mut passwords = passwords;
-            let result = st.vault.create_profile_with_factors(
-                identifier,
-                name,
-                description,
-                &factors,
-                &passwords,
-            );
-            for password in passwords.iter_mut() {
-                password.zeroize();
+            let mut credentials = credentials;
+            let result =
+                st.vault
+                    .create_profile(identifier, name, description, &factor_ids, &credentials);
+            for credential in credentials.iter_mut() {
+                credential.secret.zeroize();
             }
             let id = result.map_err(|e| map_vault_error(&e))?;
             st.session.touch();
             Ok(ResponseData::ProfileId(id))
-        }
-
-        Command::ProfileChangePassword {
-            id,
-            old_password,
-            new_password,
-        } => {
-            let old_password = Zeroizing::new(old_password);
-            let new_password = Zeroizing::new(new_password);
-            st.vault
-                .change_profile_password(&id, &old_password, &new_password)
-                .map_err(|e| map_vault_error(&e))?;
-            st.session.touch();
-            Ok(ResponseData::Ok)
-        }
-
-        Command::ProfileChangePasswordByIdentifier {
-            identifier,
-            old_password,
-            new_password,
-        } => {
-            let old_password = Zeroizing::new(old_password);
-            let new_password = Zeroizing::new(new_password);
-            st.vault
-                .change_profile_password_by_identifier(&identifier, &old_password, &new_password)
-                .map_err(|e| map_vault_error(&e))?;
-            st.session.touch();
-            Ok(ResponseData::Ok)
         }
 
         Command::ProfileDelete { id } => {
@@ -433,9 +457,14 @@ fn map_vault_error(error: &VaultError) -> ProtocolError {
         VaultError::InvalidIdentifier => ProtocolError::InvalidIdentifier,
         VaultError::ProfileIdentifierExists => ProtocolError::ProfileIdentifierExists,
         VaultError::InvalidProfileIdentifier => ProtocolError::InvalidProfileIdentifier,
+        VaultError::FactorIdentifierExists => ProtocolError::FactorIdentifierExists,
+        VaultError::InvalidFactorIdentifier => ProtocolError::InvalidFactorIdentifier,
         VaultError::NoFunctionalFactor => ProtocolError::NoFunctionalFactor,
         VaultError::FactorCount => ProtocolError::FactorCount,
         VaultError::ProfileNotFound => ProtocolError::ProfileNotFound,
+        VaultError::FactorNotFound => ProtocolError::FactorNotFound,
+        VaultError::FactorInUse => ProtocolError::FactorInUse,
+        VaultError::CredentialRequired(factor) => ProtocolError::CredentialRequired(factor.clone()),
         VaultError::LastRecovery => ProtocolError::LastRecovery,
         VaultError::Corrupt | VaultError::UnsupportedVersion => ProtocolError::VaultCorrupt,
         VaultError::NotFound => ProtocolError::Storage("vault file not found".into()),
@@ -443,6 +472,14 @@ fn map_vault_error(error: &VaultError) -> ProtocolError {
         VaultError::Io(_) | VaultError::Codec(_) => {
             ProtocolError::Storage("storage operation failed".into())
         }
-        VaultError::Crypto(_) | VaultError::AuthError(_) => ProtocolError::Internal,
+        VaultError::AuthError(error) => match error {
+            crate::auth::AuthError::InvalidFactor(_)
+            | crate::auth::AuthError::MissingFactorSecret
+            | crate::auth::AuthError::UnsupportedFactor(_) => {
+                ProtocolError::InvalidRequest(error.to_string())
+            }
+            _ => ProtocolError::Internal,
+        },
+        VaultError::Crypto(_) => ProtocolError::Internal,
     }
 }

@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-use crate::auth::profile::{FactorKind, ProfileSummary};
+use crate::auth::factor::{FactorCredential, FactorInput, FactorSummary, PasswordMode};
+use crate::auth::profile::ProfileSummary;
 use crate::vault::entry::{EntryFilter, EntryInput, EntrySummary, EntryView};
 
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
@@ -33,17 +34,29 @@ pub enum Command {
         query: String,
     },
     EntryList,
+    FactorAdd {
+        input: FactorInput,
+        secret: Option<Vec<u8>>,
+    },
+    FactorEdit {
+        id: String,
+        identifier: Option<String>,
+        name: Option<String>,
+        description: Option<String>,
+        password_mode: Option<PasswordMode>,
+        old_secret: Option<Vec<u8>>,
+        new_secret: Option<Vec<u8>>,
+    },
+    FactorDelete {
+        id: String,
+    },
+    FactorList,
     ProfileAdd {
         identifier: String,
         name: String,
         description: String,
-        factors: Vec<FactorKind>,
-        passwords: Vec<String>,
-    },
-    ProfileChangePassword {
-        id: String,
-        old_password: String,
-        new_password: String,
+        factor_ids: Vec<String>,
+        credentials: Vec<FactorCredential>,
     },
     ProfileDelete {
         id: String,
@@ -53,12 +66,6 @@ pub enum Command {
     },
     ProfileDisable {
         id: String,
-    },
-    /// Change a profile password located by its user-supplied identifier.
-    ProfileChangePasswordByIdentifier {
-        identifier: String,
-        old_password: String,
-        new_password: String,
     },
     /// Delete a profile located by its user-supplied identifier.
     ProfileDeleteByIdentifier {
@@ -105,7 +112,7 @@ pub enum UnlockMethod {
     },
     Profile {
         id: String,
-        credentials: Vec<String>,
+        credentials: Vec<FactorCredential>,
     },
 }
 
@@ -123,14 +130,17 @@ pub enum ResponseData {
     Entry(EntryView),
     Entries(Vec<EntrySummary>),
     Profiles(Vec<ProfileSummary>),
+    Factors(Vec<FactorSummary>),
     EntryId(String),
     ProfileId(String),
+    FactorId(String),
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct StatusInfo {
     pub vault_state: String,
     pub unlocked: bool,
+    pub factors: usize,
     pub profiles: usize,
     pub entries: usize,
     pub session_ttl_secs: u64,
@@ -147,9 +157,14 @@ pub enum ProtocolError {
     InvalidIdentifier,
     ProfileIdentifierExists,
     InvalidProfileIdentifier,
+    FactorIdentifierExists,
+    InvalidFactorIdentifier,
     NoFunctionalFactor,
     FactorCount,
     ProfileNotFound,
+    FactorNotFound,
+    FactorInUse,
+    CredentialRequired(String),
     LastRecovery,
     InvalidRequest(String),
     VaultCorrupt,
@@ -173,11 +188,20 @@ impl std::fmt::Display for ProtocolError {
                 write!(f, "profile identifier already exists")
             }
             ProtocolError::InvalidProfileIdentifier => write!(f, "invalid profile identifier"),
+            ProtocolError::FactorIdentifierExists => {
+                write!(f, "factor identifier already exists")
+            }
+            ProtocolError::InvalidFactorIdentifier => write!(f, "invalid factor identifier"),
             ProtocolError::NoFunctionalFactor => {
-                write!(f, "profile requires at least one password factor")
+                write!(f, "profile requires at least one functional factor")
             }
             ProtocolError::FactorCount => write!(f, "authentication factor count mismatch"),
             ProtocolError::ProfileNotFound => write!(f, "profile not found"),
+            ProtocolError::FactorNotFound => write!(f, "factor not found"),
+            ProtocolError::FactorInUse => write!(f, "factor is referenced by a profile"),
+            ProtocolError::CredentialRequired(factor) => {
+                write!(f, "credential required for factor '{factor}'")
+            }
             ProtocolError::LastRecovery => {
                 write!(f, "refusing to remove the final recovery mechanism")
             }

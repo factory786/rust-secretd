@@ -48,7 +48,7 @@ manually.
 | Vault and persistence | 7 | 0 | 2 |
 | Authentication and profiles | 10 | 0 | 1 |
 | Daemon and session | 5 | 0 | 1 |
-| IPC and CLI | 6 | 1 | 1 |
+| IPC and CLI | 7 | 1 | 1 |
 | Testing and security validation | 4 | 1 | 3 |
 | Future extensions | 0 | 0 | 1 |
 
@@ -122,7 +122,7 @@ Wrap/unwrap IMK and VEK with authenticated associated data.
 Combine multiple factors within one profile using n-of-n XOR secret sharing.
 
 **Implementation:** `split`/`combine` in `src/crypto/secret_sharing.rs` implement n-of-n XOR sharing; `Key::xor_in_place` lives in `src/crypto/keys.rs`.
-**Tests:** `tests/crypto.rs::secret_sharing_requires_all_shares`, `tests/vault.rs::multi_factor_profile_requires_all_passwords`.
+**Tests:** `tests/crypto.rs::secret_sharing_requires_all_shares`, `tests/vault.rs::profile_requires_every_functional_factor`.
 **Commit:** `73ceae3` (core implementation).
 
 ### G10 — Zeroization of sensitive material ✅
@@ -252,99 +252,91 @@ Generate IMK and VEK randomly; never derive them directly from passwords.
 ### G23 — Independent password profiles recovering the same IMK ✅
 Every profile wraps the same IMK with its own salt, parameters, nonce, and tag.
 
-**Implementation:** `Profile::create_with_factors` generates a fresh random `profile_kek` and wraps the same IMK; each profile stores its own salt, KDF parameters, wrapped share, and wrapped IMK (`src/auth/profile.rs`). `Vault::unlock_profile` unlocks through one profile independently.
-**Tests:** `tests/vault.rs::profiles_recover_same_imk_independently`, `wrong_profile_password_fails`.
+**Implementation:** `Profile::create` generates a fresh random `profile_kek` and wraps the same IMK under a profile-specific KEK; each profile references vault-level factors and stores its own wrapped IMK (`src/auth/profile.rs`). `Vault::unlock_profile` unlocks through one profile independently.
+**Tests:** `tests/vault.rs::password_factor_verifier_rejects_wrong_password`, `deleting_referenced_factor_is_rejected_and_rewrap_preserves_profiles`.
 **Commit:** `73ceae3` (core implementation).
 
 ### G24 — AND within a profile, OR across profiles ✅
 Multiple factors within a profile require all factors; any enabled profile can
 unlock.
 
-**Implementation:** `Profile::create_with_factors` splits `profile_kek` into one share per functional password factor; `Profile::unlock` requires one credential per functional factor, unwraps every share, and combines them (AND), while dummy factors are skipped. `Vault::unlock_profile` and `Command::Unlock` select one profile (OR).
-**Tests:** `tests/vault.rs::multi_factor_profile_requires_all_passwords`, `typed_factors_create_and_unlock`.
+**Implementation:** `Profile::create` splits `profile_kek` into one share per functional factor and wraps each share under that factor's key; `Profile::unlock` requires one credential per functional factor, unwraps every share, and combines them (AND). Non-functional factors are skipped. `Vault::unlock_profile` and `Command::Unlock` select one profile (OR).
+**Tests:** `tests/vault.rs::profile_requires_every_functional_factor`, `non_functional_factors_are_persisted_but_skipped`.
 **Commit:** `73ceae3` (core implementation).
 
 ### G25 — Profile lifecycle ✅
-Add, change password, delete, enable, disable, and revoke profiles.
+Add, edit, delete, enable, disable, and revoke profiles. Profile passwords are
+replaced by editing the referenced factor; profiles themselves have no secret.
 
-**Implementation:** `Vault::{create_password_profile, create_password_profile_factors, create_profile_with_factors, change_profile_password, delete_profile, set_profile_enabled, list_profiles}` in `src/vault/store.rs`; helpers in `src/auth/manager.rs`; CLI `profile add|change-password|delete|enable|disable|list` in `src/cli/commands.rs`.
-**Tests:** `tests/vault.rs::changing_profile_password_keeps_entries_readable`, `disabled_profile_cannot_unlock`, `profiles_recover_same_imk_independently`.
+**Implementation:** `Vault::{create_profile, delete_profile, set_profile_enabled, list_profiles}` plus `*_by_identifier` variants in `src/vault/store.rs`; CLI `profile add|delete|enable|disable|list` in `src/cli/commands.rs`. Factor secrets are changed with `factor edit`.
+**Tests:** `tests/vault.rs::profile_lookup_and_mutation_by_identifier`, `profile_identifiers_must_be_unique_and_non_empty`.
 **Commit:** `73ceae3` (core implementation).
 
 ### G26 — Final recovery mechanism protection ✅
 Refuse to delete the final usable recovery mechanism.
 
 **Implementation:** `Vault::delete_profile` calls `manager::can_remove(&profiles, id, true)` and returns `VaultError::LastRecovery` when removal would leave no usable path; the MASTERKEYS wrapper is always present.
-**Tests:** No dedicated automated test for the refusal path; `tests/vault.rs::profiles_recover_same_imk_independently` deletes a non-final profile.
+**Tests:** No dedicated automated test for the refusal path; `tests/vault.rs::profile_lookup_and_mutation_by_identifier` deletes a non-final profile.
 **Commit:** `73ceae3` (core implementation).
 
 ### G27 — Profile persistence inside the vault ✅
 Persist profiles in the encrypted vault container; never store plaintext
 passwords.
 
-**Implementation:** `VaultFile.profiles: Vec<Profile>` in `src/vault/format.rs`; `Profile` stores `id`, `identifier`, `name`, `description`, `enabled`, typed `factors`, `wrapped_imk`, and `format_version` — only salts, KDF parameters, wrapped shares, and wrapped keys, never plaintext passwords (`src/auth/profile.rs`).
+**Implementation:** `VaultFile` carries `factors: Vec<Factor>` and `profiles: Vec<Profile>` in `src/vault/format.rs`; `Factor` stores only salt, KDF parameters, an authenticated verifier and metadata, while `Profile` stores `factor_ids`, wrapped shares, `wrapped_imk`, and `format_version`. No plaintext password or file content is persisted (`src/auth/factor.rs`, `src/auth/profile.rs`).
 **Tests:** `tests/vault.rs::vault_file_does_not_contain_plaintext`.
 **Commit:** `73ceae3` (core implementation; `identifier` added by G52 and typed factors by G53).
 
 ### G52 — User-supplied profile identifiers ✅
 Profiles carry a user-supplied identifier that is unique within the vault and
-can be used to locate a profile exactly for unlock, password change, enable,
-disable, and delete.
+can be used to locate a profile exactly for unlock, enable, disable, and
+delete.
 
 **Implementation:** `Profile` and `ProfileSummary` in `src/auth/profile.rs` carry
 `identifier`; `manager::find_by_identifier` in `src/auth/manager.rs`;
-`Vault::{create_password_profile, create_password_profile_factors,
-change_profile_password_by_identifier, delete_profile_by_identifier,
-set_profile_enabled_by_identifier}` in `src/vault/store.rs` validate identifiers
-and enforce uniqueness; `Command::{ProfileChangePasswordByIdentifier,
-ProfileDeleteByIdentifier, ProfileEnableByIdentifier,
+`Vault::{delete_profile_by_identifier, set_profile_enabled_by_identifier}` in
+`src/vault/store.rs` validate identifiers and enforce uniqueness;
+`Command::{ProfileDeleteByIdentifier, ProfileEnableByIdentifier,
 ProfileDisableByIdentifier}` in `src/ipc/protocol.rs`; daemon dispatch in
-`src/daemon/server.rs`; CLI `profile add|change-password|delete|enable|disable`
-identifier flags and `unlock --profile-identifier` in `src/cli/commands.rs`.
-The container format is bumped to version 3; version 1 and 2 profiles are
-decoded with their original layout and migrated at load time, using the system
-profile id as the initial identifier. The internal profile id remains the
-associated-data binding, so identifiers can change without rewrapping keys.
+`src/daemon/server.rs`; CLI `profile add|delete|enable|disable` identifier
+flags and `unlock --profile-identifier` in `src/cli/commands.rs`. G55 removed
+profile password change; editing the referenced factor replaces it.
+The container format was bumped to version 3 for this goal. G55 later replaced
+profile password change with factor editing and bumped the format to version 5;
+the internal profile id remains the associated-data binding, so identifiers can
+change without rewrapping keys.
 **Tests:** `tests/vault.rs::profile_identifiers_must_be_unique_and_non_empty`,
-`profile_lookup_and_mutation_by_identifier`,
-`profile_identifier_persists_across_reload`,
-`legacy_v2_profiles_are_migrated_to_identifiers`, and daemon profile identifier
+`profile_lookup_and_mutation_by_identifier`, and daemon profile identifier
 commands in `tests/daemon.rs::daemon_end_to_end`.
 **Commit:** `a850ddb` (feature branch `feature/G52-profile-identifier`).
 **References:** `REQUIREMENTS.md` §6, `DESIGN.md` §5.1, §5.2, §6.1.
 
-### G53 — Typed factor entities ✅
+### G53 — Typed factor entities (superseded by G55) ✅
 Profiles declare an ordered list of typed factors. Password factors are
-functional; Bluetooth, FIDO and fingerprint factors are persisted as dummy
-descriptors and never authenticate.
+functional; Bluetooth and fingerprint factors are persisted as dummy
+descriptors and never authenticate. G55 moved factors out of profiles into
+vault-level entities; the type taxonomy and non-functional semantics remain.
 
-**Implementation:** `FactorKind { Password, Bluetooth, Fido, Fingerprint }`,
-`Factor { kind, protection: Option<FactorProtection> }`, and `FactorSummary` in
-`src/auth/profile.rs`; `Profile::create_with_factors` splits the profile KEK
-only across functional password factors and skips dummy factors during
-`unlock`; `ProfileSummary.factors` reports each kind and functional flag.
-`Vault::create_profile_with_factors` validates that at least one password
-factor exists and that one password is supplied per password factor. The
-container format is bumped to version 4; v3 factors migrate to typed password
-factors and v1/v2 factors migrate through the existing profile migration.
-**Tests:** `tests/vault.rs::typed_factors_create_and_unlock`,
-`profile_requires_at_least_one_password_factor`,
-`dummy_factors_do_not_weaken_password_protection`,
-`changing_password_preserves_dummy_factors`,
-`mixed_factors_survive_reload`,
-`legacy_v3_profiles_are_migrated_to_factor_entities`, and daemon typed factor
-coverage in `tests/daemon.rs::daemon_end_to_end`.
+**Historical implementation:** Embedded typed factors in profiles, with
+`FactorKind { Password, Bluetooth, Fingerprint }`, `FactorProtection`, and
+`FactorSummary`; only password factors were functional. The container format
+was version 4. G55 replaced this layout with vault-level factor entities and
+format 5; the current implementation lives in `src/auth/factor.rs`.
+**Tests:** Historical tests were removed by G55 and replaced by the factor
+entity suite in `tests/vault.rs`.
 **Commit:** `4864fbb` (feature branch `feature/G53-factor-entity`).
+**Superseded:** G55 removed embedded profile factors. The historical tests named
+above were replaced by factor-entity tests in `tests/vault.rs`.
 **References:** `REQUIREMENTS.md` §5, §6, `DESIGN.md` §5.1, §5.2, §6.1.
 
 ### G28 — Additional authentication providers ⬜
 Fingerprint, Bluetooth, hardware, FIDO2, and TPM providers behind the
-`AuthProvider` trait. Only the password provider is implemented. The
-Bluetooth, FIDO and fingerprint factor types exist as dummy descriptors (G53);
-they are not functional providers.
+`AuthProvider` trait. Only password and file factors are functional. Bluetooth
+and fingerprint factor types exist as non-functional metadata (G55); they are
+not functional providers.
 **Remaining:** implement and test each provider; do not report a provider as
 implemented until it is tested.
-**References:** `src/auth/providers/mod.rs`, `DESIGN.md` §4.6–§4.8.
+**References:** `src/auth/providers/mod.rs`, `DESIGN.md` §4.7–§4.9.
 
 ---
 
@@ -438,9 +430,10 @@ unlocked vault.
 `init`, `server start|stop|status`, `unlock`, `lock`, `status`,
 `vault load|save|backup|restore`,
 `entry add|get|edit|delete|search|list`,
-`profile add|change-password|delete|enable|disable|list`.
+`factor add|edit|delete|list`,
+`profile add|delete|enable|disable|list`.
 
-**Implementation:** `Cli`/`Commands` and `run` in `src/cli/commands.rs` implement `init`, `server start|stop|status`, `unlock`, `lock`, `status`, `vault load|save|backup|restore`, `entry add|get|edit|delete|search|list`, and `profile add|change-password|delete|enable|disable|list`; `resolve_socket`/`resolve_vault` handle defaults.
+**Implementation:** `Cli`/`Commands` and `run` in `src/cli/commands.rs` implement `init`, `server start|stop|status`, `unlock`, `lock`, `status`, `vault load|save|backup|restore`, `entry add|get|edit|delete|search|list`, `factor add|edit|delete|list`, and `profile add|delete|enable|disable|list`; `resolve_socket`/`resolve_vault` handle defaults.
 **Tests:** Covered indirectly by `tests/daemon.rs::daemon_end_to_end`; no dedicated CLI test.
 **Commit:** `73ceae3` (core implementation).
 
@@ -470,6 +463,56 @@ two-factor profile unlock, and cancel; manual `unlock --help`.
 **Commit:** `28ebd85` (core implementation).
 **References:** `REQUIREMENTS.md` §9, `DESIGN.md` §11.
 
+### G55 — User-defined factor entities ✅
+Factors are first-class vault entities with user-supplied unique identifiers.
+Users can add, edit and delete password, file, Bluetooth and fingerprint
+factors, and profiles reference existing factors by identifier.
+
+Password factors support `retained` and `session` retention modes. Retained
+factor keys may be cached in daemon memory while the vault is unlocked; session
+factors are never cached. Neither mode persists the password. Password and file
+factors store only salt, KDF parameters and an authenticated verifier. File
+factors derive their key from file content bytes without storing the content.
+Bluetooth and fingerprint factors are persisted as non-functional metadata until
+real providers exist.
+
+Profiles store factor ids and one wrapped profile-KEK share per functional
+factor. Deleting a referenced factor is rejected. Changing a factor secret
+rewraps every affected profile share without re-encrypting entries. Vault
+format 5 is introduced without backward compatibility.
+
+**Implementation:** `src/auth/factor.rs` defines `Factor`, `FactorInput`,
+`FactorProtection`, `FactorSummary`, `FactorCredential`, `FactorKind
+{Password, File, Bluetooth, Fingerprint}`, and `PasswordMode
+{Retained, Session}`. Functional factors store an Argon2id salt, KDF parameters,
+and a random check value wrapped under the factor key as an authenticated
+verifier. `Vault::{add_factor, edit_factor, change_factor_secret, update_factor,
+delete_factor, list_factors}` in `src/vault/store.rs` validate identifiers,
+enforce uniqueness, reject deletion of referenced factors, and maintain a
+session-scoped retained-key cache. `update_factor` applies metadata and secret
+changes atomically. `Profile` stores `factor_ids` and one wrapped
+share per functional factor; `change_factor_secret` rewraps affected shares
+without touching entries. IPC adds `FactorAdd|FactorEdit|FactorDelete|FactorList`
+and profile creation takes factor ids plus credentials; CLI adds
+`factor add|edit|delete|list`, `profile add --factor IDENTIFIER`, and
+`unlock --factor-file IDENTIFIER=PATH`. Vault format 5 and protocol version 5
+are introduced without backward compatibility.
+**Tests:** `tests/vault.rs::factors_are_unique_validated_and_persisted`,
+`password_factor_verifier_rejects_wrong_password`,
+`profile_requires_every_functional_factor`,
+`file_factor_uses_content_and_never_stores_it`,
+`non_functional_factors_are_persisted_but_skipped`,
+`deleting_referenced_factor_is_rejected_and_rewrap_preserves_profiles`,
+`retained_factor_cache_is_session_scoped`, `session_factor_is_never_cached`,
+`factor_metadata_edit_does_not_break_profiles`,
+`profile_identifiers_must_be_unique_and_non_empty`,
+`profile_lookup_and_mutation_by_identifier`,
+`profile_rejects_unknown_duplicate_or_missing_factors`,
+`factor_list_reports_usage_and_functional_status`; daemon factor coverage in
+`tests/daemon.rs::daemon_end_to_end`.
+**Commit:** `174089d` (feature branch `feature/G55-user-factors`).
+**References:** `REQUIREMENTS.md` §5, §6, `DESIGN.md` §4.4–§4.7, §5.1–§5.3.
+
 ---
 
 ## 7. Testing and security validation
@@ -484,10 +527,10 @@ sharing, KDF determinism/salt sensitivity, nonce uniqueness.
 
 ### G43 — Vault and authentication tests ✅
 Init/unlock/persist, wrong password, no plaintext at rest, independent profiles,
-AND/OR semantics, lock clearing, backup/restore, tamper detection, profile
-password change without re-encryption.
+AND/OR semantics, lock clearing, backup/restore, tamper detection, and factor
+secret change without re-encryption.
 
-**Implementation:** `tests/vault.rs` covers init/unlock/persist (`create_unlock_persist_and_wrong_password`), no plaintext at rest (`vault_file_does_not_contain_plaintext`), independent profiles (`profiles_recover_same_imk_independently`), wrong profile password (`wrong_profile_password_fails`), lock clearing (`lock_clears_entries`), backup/restore (`backup_and_restore`), tamper detection (`tampering_is_detected`), password change without re-encryption (`changing_profile_password_keeps_entries_readable`), multi-factor AND (`multi_factor_profile_requires_all_passwords`), disabled profile (`disabled_profile_cannot_unlock`), locked save rejection (`save_while_locked_is_rejected_and_preserves_entries`), and corrupt restore safety (`corrupt_restore_does_not_destroy_vault`).
+**Implementation:** `tests/vault.rs` covers init/unlock/persist (`create_unlock_persist_and_wrong_password`), no plaintext at rest (`vault_file_does_not_contain_plaintext`), independent profiles and wrong credentials (`password_factor_verifier_rejects_wrong_password`), lock clearing (`lock_clears_entries`), backup/restore (`backup_and_restore`), tamper detection (`tampering_is_detected`), factor secret change without re-encryption (`deleting_referenced_factor_is_rejected_and_rewrap_preserves_profiles`), multi-factor AND (`profile_requires_every_functional_factor`), disabled profile (`profile_lookup_and_mutation_by_identifier`), locked save rejection (`save_while_locked_is_rejected_and_preserves_entries`), corrupt restore safety (`corrupt_restore_does_not_destroy_vault`), file factors (`file_factor_uses_content_and_never_stores_it`), and retained/session cache behavior (`retained_factor_cache_is_session_scoped`, `session_factor_is_never_cached`).
 **Tests:** The file `tests/vault.rs` is the acceptance suite for this goal.
 **Commit:** `73ceae3` (core implementation).
 
@@ -513,7 +556,7 @@ tamper rejection). A single consolidated invariant test matrix is still
 missing.
 
 **Implementation:** Invariants are covered across `tests/vault.rs` (same IMK, profile isolation, no re-encryption, MASTERKEYS recovery, lock denial, tamper rejection) and `tests/crypto.rs`; there is no single named test per `DESIGN.md` §15 invariant.
-**Tests:** `profiles_recover_same_imk_independently`, `changing_profile_password_keeps_entries_readable`, `create_unlock_persist_and_wrong_password`, `lock_clears_entries`, `tampering_is_detected`.
+**Tests:** `password_factor_verifier_rejects_wrong_password`, `deleting_referenced_factor_is_rejected_and_rewrap_preserves_profiles`, `create_unlock_persist_and_wrong_password`, `lock_clears_entries`, `tampering_is_detected`.
 **Commit:** `73ceae3` (core implementation).
 **Remaining:** map every invariant to a named test.
 

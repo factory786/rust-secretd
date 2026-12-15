@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use secretd::auth::profile::FactorKind;
+use secretd::auth::factor::{FactorCredential, FactorInput, FactorKind, PasswordMode};
 use secretd::ipc::client;
 use secretd::ipc::protocol::{Command, ProtocolError, Request, ResponseData, UnlockMethod};
 use secretd::vault::entry::EntryInput;
@@ -114,15 +114,105 @@ async fn daemon_end_to_end() {
         _ => panic!("expected entries"),
     }
 
-    // Profile identifier commands.
+    // Factors are first-class entities referenced by profiles.
+    let password_factor = match send(
+        &socket_path,
+        Command::FactorAdd {
+            input: FactorInput {
+                identifier: "laptop-pw".into(),
+                name: "Laptop password".into(),
+                description: String::new(),
+                kind: FactorKind::Password,
+                password_mode: Some(PasswordMode::Session),
+            },
+            secret: Some(b"profile-pw".to_vec()),
+        },
+    )
+    .await
+    .unwrap()
+    {
+        ResponseData::FactorId(id) => id,
+        _ => panic!("expected factor id"),
+    };
+
+    let bluetooth_factor = match send(
+        &socket_path,
+        Command::FactorAdd {
+            input: FactorInput {
+                identifier: "laptop-bt".into(),
+                name: "Laptop Bluetooth".into(),
+                description: String::new(),
+                kind: FactorKind::Bluetooth,
+                password_mode: None,
+            },
+            secret: None,
+        },
+    )
+    .await
+    .unwrap()
+    {
+        ResponseData::FactorId(id) => id,
+        _ => panic!("expected factor id"),
+    };
+
+    let fingerprint_factor = match send(
+        &socket_path,
+        Command::FactorAdd {
+            input: FactorInput {
+                identifier: "laptop-fp".into(),
+                name: "Laptop fingerprint".into(),
+                description: String::new(),
+                kind: FactorKind::Fingerprint,
+                password_mode: None,
+            },
+            secret: None,
+        },
+    )
+    .await
+    .unwrap()
+    {
+        ResponseData::FactorId(id) => id,
+        _ => panic!("expected factor id"),
+    };
+
+    match send(
+        &socket_path,
+        Command::FactorAdd {
+            input: FactorInput {
+                identifier: "laptop-pw".into(),
+                name: "duplicate".into(),
+                description: String::new(),
+                kind: FactorKind::Password,
+                password_mode: Some(PasswordMode::Session),
+            },
+            secret: Some(b"pw".to_vec()),
+        },
+    )
+    .await
+    {
+        Err(error) => assert_eq!(error, ProtocolError::FactorIdentifierExists),
+        Ok(_) => panic!("expected duplicate factor rejection"),
+    }
+
+    match send(&socket_path, Command::FactorList).await.unwrap() {
+        ResponseData::Factors(list) => {
+            assert_eq!(list.len(), 3);
+            assert!(list.iter().any(|factor| factor.id == password_factor));
+        }
+        _ => panic!("expected factors"),
+    }
+
     let profile_id = match send(
         &socket_path,
         Command::ProfileAdd {
             identifier: "laptop".into(),
             name: "laptop".into(),
             description: String::new(),
-            factors: vec![FactorKind::Password, FactorKind::Bluetooth],
-            passwords: vec!["profile-pw".into()],
+            factor_ids: vec![password_factor.clone(), bluetooth_factor.clone()],
+            credentials: vec![FactorCredential {
+                factor_id: password_factor.clone(),
+                secret: b"profile-pw".to_vec(),
+            }],
         },
     )
     .await
@@ -139,8 +229,8 @@ async fn daemon_end_to_end() {
             identifier: "dummy-only".into(),
             name: "dummy".into(),
             description: String::new(),
-            factors: vec![FactorKind::Bluetooth, FactorKind::Fingerprint],
-            passwords: Vec::new(),
+            factor_ids: vec![bluetooth_factor.clone(), fingerprint_factor.clone()],
+            credentials: Vec::new(),
         },
     )
     .await
@@ -163,16 +253,22 @@ async fn daemon_end_to_end() {
         _ => panic!("expected profiles"),
     }
 
+    // Changing the factor secret rewraps the profile share.
     send(
         &socket_path,
-        Command::ProfileChangePasswordByIdentifier {
-            identifier: "laptop".into(),
-            old_password: "profile-pw".into(),
-            new_password: "profile-pw2".into(),
+        Command::FactorEdit {
+            id: password_factor.clone(),
+            identifier: None,
+            name: None,
+            description: None,
+            password_mode: None,
+            old_secret: Some(b"profile-pw".to_vec()),
+            new_secret: Some(b"profile-pw2".to_vec()),
         },
     )
     .await
     .unwrap();
+
     send(
         &socket_path,
         Command::ProfileDisableByIdentifier {
@@ -190,19 +286,43 @@ async fn daemon_end_to_end() {
     .await
     .unwrap();
 
+    // A referenced factor cannot be deleted.
+    match send(
+        &socket_path,
+        Command::FactorDelete {
+            id: bluetooth_factor.clone(),
+        },
+    )
+    .await
+    {
+        Err(error) => assert_eq!(error, ProtocolError::FactorInUse),
+        Ok(_) => panic!("expected factor-in-use rejection"),
+    }
+
     // Lock, then unlock through the profile and its updated password.
     send(&socket_path, Command::Lock).await.unwrap();
     send(
         &socket_path,
         Command::Unlock(UnlockMethod::Profile {
             id: profile_id,
-            credentials: vec!["profile-pw2".into()],
+            credentials: vec![FactorCredential {
+                factor_id: password_factor.clone(),
+                secret: b"profile-pw2".to_vec(),
+            }],
         }),
     )
     .await
     .unwrap();
 
-    // Remove the profile by identifier; MASTERKEYS remains a recovery path.
+    match send(&socket_path, Command::Status).await.unwrap() {
+        ResponseData::Status(status) => {
+            assert_eq!(status.factors, 3);
+            assert_eq!(status.profiles, 1);
+        }
+        _ => panic!("expected status"),
+    }
+
+    // Remove the profile by identifier; its factors can then be deleted.
     send(
         &socket_path,
         Command::ProfileDeleteByIdentifier {
@@ -215,6 +335,14 @@ async fn daemon_end_to_end() {
         ResponseData::Profiles(list) => assert!(list.is_empty()),
         _ => panic!("expected profiles"),
     }
+    send(
+        &socket_path,
+        Command::FactorDelete {
+            id: bluetooth_factor,
+        },
+    )
+    .await
+    .unwrap();
 
     // Lock, then retrieval must fail.
     send(&socket_path, Command::Lock).await.unwrap();

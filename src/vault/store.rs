@@ -1,14 +1,18 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use zeroize::Zeroizing;
 
 use crate::auth::{
-    self, manager, master,
-    master::MasterWrapper,
-    profile::{Factor, FactorKind, FactorProtection, Profile, ProfileInput, ProfileSummary},
+    self,
+    factor::{
+        Factor, FactorCredential, FactorInput, FactorKind, FactorSummary, FactorUpdate,
+        PasswordMode,
+    },
+    manager, master,
+    profile::{Profile, ProfileInput, ProfileSummary},
 };
-use crate::crypto::{self, encryption, kdf, key_wrapping, key_wrapping::WrappedKey, Key};
+use crate::crypto::{self, encryption, kdf, key_wrapping, Key};
 use crate::vault::entry::{
     new_id, now_unix, Entry, EntryFilter, EntryInput, EntrySummary, EntryView, MAX_IDENTIFIER_LEN,
 };
@@ -34,12 +38,22 @@ pub enum VaultError {
     ProfileIdentifierExists,
     #[error("invalid profile identifier")]
     InvalidProfileIdentifier,
-    #[error("profile requires at least one password factor")]
+    #[error("factor identifier already exists")]
+    FactorIdentifierExists,
+    #[error("invalid factor identifier")]
+    InvalidFactorIdentifier,
+    #[error("profile requires at least one functional factor")]
     NoFunctionalFactor,
     #[error("authentication factor count mismatch")]
     FactorCount,
     #[error("profile not found")]
     ProfileNotFound,
+    #[error("factor not found")]
+    FactorNotFound,
+    #[error("factor is referenced by a profile")]
+    FactorInUse,
+    #[error("credential required for factor '{0}'")]
+    CredentialRequired(String),
     #[error("cannot remove the final recovery mechanism")]
     LastRecovery,
     #[error("corrupt or unsupported vault file")]
@@ -56,205 +70,6 @@ pub enum VaultError {
     Codec(String),
     #[error("auth error: {0}")]
     AuthError(#[from] auth::AuthError),
-}
-
-/// Entry layout written by container format version 1 (before user-supplied
-/// identifiers existed). Used only to read and migrate legacy vaults.
-#[derive(serde::Deserialize)]
-struct LegacyEntry {
-    id: String,
-    title: String,
-    username: String,
-    password: String,
-    url: String,
-    notes: String,
-    attributes: BTreeMap<String, String>,
-    created: u64,
-    modified: u64,
-    format_version: u16,
-}
-
-impl LegacyEntry {
-    fn migrate(self) -> Result<Entry, VaultError> {
-        if self.format_version != crate::MIN_SUPPORTED_VAULT_FORMAT_VERSION {
-            return Err(VaultError::UnsupportedVersion);
-        }
-        let identifier = self.id.clone();
-        Ok(Entry {
-            id: self.id,
-            identifier,
-            title: self.title,
-            username: self.username,
-            password: self.password,
-            url: self.url,
-            notes: self.notes,
-            attributes: self.attributes,
-            created: self.created,
-            modified: self.modified,
-            format_version: VAULT_FORMAT_VERSION,
-        })
-    }
-}
-
-/// Password protection layout used before profiles stored typed factors.
-#[derive(serde::Deserialize)]
-struct LegacyFactorProtection {
-    provider: FactorKind,
-    salt: Vec<u8>,
-    kdf: kdf::KdfParams,
-    wrapped_share: WrappedKey,
-}
-
-impl LegacyFactorProtection {
-    fn migrate(self) -> Factor {
-        Factor {
-            kind: self.provider,
-            protection: Some(FactorProtection {
-                salt: self.salt,
-                kdf: self.kdf,
-                wrapped_share: self.wrapped_share,
-            }),
-        }
-    }
-}
-
-/// Profile layout written before container format version 3 (before
-/// user-supplied profile identifiers existed). Used only to migrate legacy
-/// vaults.
-#[derive(serde::Deserialize)]
-struct LegacyProfile {
-    id: String,
-    name: String,
-    description: String,
-    enabled: bool,
-    factors: Vec<LegacyFactorProtection>,
-    wrapped_imk: WrappedKey,
-    format_version: u16,
-}
-
-impl LegacyProfile {
-    fn migrate(self) -> Result<Profile, VaultError> {
-        if !(crate::MIN_SUPPORTED_VAULT_FORMAT_VERSION..crate::PROFILE_IDENTIFIER_FORMAT_VERSION)
-            .contains(&self.format_version)
-        {
-            return Err(VaultError::UnsupportedVersion);
-        }
-        let identifier = self.id.clone();
-        Ok(Profile {
-            id: self.id,
-            identifier,
-            name: self.name,
-            description: self.description,
-            enabled: self.enabled,
-            factors: self
-                .factors
-                .into_iter()
-                .map(LegacyFactorProtection::migrate)
-                .collect(),
-            wrapped_imk: self.wrapped_imk,
-            format_version: VAULT_FORMAT_VERSION,
-        })
-    }
-}
-
-/// Profile layout written by container format version 3: identifiers are
-/// present, but factors are still untyped password protections.
-#[derive(serde::Deserialize)]
-struct ProfileV3 {
-    id: String,
-    identifier: String,
-    name: String,
-    description: String,
-    enabled: bool,
-    factors: Vec<LegacyFactorProtection>,
-    wrapped_imk: WrappedKey,
-    format_version: u16,
-}
-
-impl ProfileV3 {
-    fn migrate(self) -> Result<Profile, VaultError> {
-        if self.format_version != crate::PROFILE_IDENTIFIER_FORMAT_VERSION {
-            return Err(VaultError::UnsupportedVersion);
-        }
-        Ok(Profile {
-            id: self.id,
-            identifier: self.identifier,
-            name: self.name,
-            description: self.description,
-            enabled: self.enabled,
-            factors: self
-                .factors
-                .into_iter()
-                .map(LegacyFactorProtection::migrate)
-                .collect(),
-            wrapped_imk: self.wrapped_imk,
-            format_version: VAULT_FORMAT_VERSION,
-        })
-    }
-}
-
-/// Container layout used before profile records carried identifiers. The
-/// remaining fields are unchanged; entries stay opaque ciphertext here.
-#[derive(serde::Deserialize)]
-struct LegacyVaultFile {
-    magic: [u8; 8],
-    format_version: u16,
-    vault_id: [u8; 16],
-    master: MasterWrapper,
-    wrapped_vek: WrappedKey,
-    profiles: Vec<LegacyProfile>,
-    entries: Vec<EncryptedEntry>,
-}
-
-impl LegacyVaultFile {
-    fn migrate(self) -> Result<VaultFile, VaultError> {
-        let mut profiles = Vec::with_capacity(self.profiles.len());
-        for profile in self.profiles {
-            profiles.push(profile.migrate()?);
-        }
-        Ok(VaultFile {
-            magic: self.magic,
-            format_version: self.format_version,
-            vault_id: self.vault_id,
-            master: self.master,
-            wrapped_vek: self.wrapped_vek,
-            profiles,
-            entries: self.entries,
-        })
-    }
-}
-
-/// Container layout used before profiles stored typed factor entities.
-#[derive(serde::Deserialize)]
-struct VaultFileV3 {
-    magic: [u8; 8],
-    format_version: u16,
-    vault_id: [u8; 16],
-    master: MasterWrapper,
-    wrapped_vek: WrappedKey,
-    profiles: Vec<ProfileV3>,
-    entries: Vec<EncryptedEntry>,
-}
-
-impl VaultFileV3 {
-    fn migrate(self) -> Result<VaultFile, VaultError> {
-        if self.format_version != crate::PROFILE_IDENTIFIER_FORMAT_VERSION {
-            return Err(VaultError::UnsupportedVersion);
-        }
-        let mut profiles = Vec::with_capacity(self.profiles.len());
-        for profile in self.profiles {
-            profiles.push(profile.migrate()?);
-        }
-        Ok(VaultFile {
-            magic: self.magic,
-            format_version: self.format_version,
-            vault_id: self.vault_id,
-            master: self.master,
-            wrapped_vek: self.wrapped_vek,
-            profiles,
-            entries: self.entries,
-        })
-    }
 }
 
 #[derive(serde::Deserialize)]
@@ -345,6 +160,9 @@ pub struct Vault {
     path: PathBuf,
     file: VaultFile,
     unlocked: Option<Unlocked>,
+    /// Verified factor keys for retained password factors. This cache is
+    /// memory-only and is cleared on lock and reload.
+    factor_cache: HashMap<String, Key>,
 }
 
 impl Vault {
@@ -365,6 +183,7 @@ impl Vault {
             vault_id,
             master,
             wrapped_vek,
+            factors: Vec::new(),
             profiles: Vec::new(),
             entries: Vec::new(),
         };
@@ -376,6 +195,7 @@ impl Vault {
                 vek,
                 entries: HashMap::new(),
             }),
+            factor_cache: HashMap::new(),
         };
         vault.write_file()?;
         Ok(vault)
@@ -389,12 +209,10 @@ impl Vault {
             path: path.to_path_buf(),
             file,
             unlocked: None,
+            factor_cache: HashMap::new(),
         })
     }
 
-    /// Decode the container, migrating profile records from earlier format
-    /// versions while preserving the container's original version so entries
-    /// can still be decoded with their historical layout.
     fn decode_file(bytes: &[u8]) -> Result<VaultFile, VaultError> {
         let header: VaultHeader = Self::decode(bytes)?;
         if header.magic != MAGIC {
@@ -403,15 +221,7 @@ impl Vault {
         if !supported_version(header.format_version) {
             return Err(VaultError::UnsupportedVersion);
         }
-        if header.format_version >= crate::FACTOR_ENTITY_FORMAT_VERSION {
-            Self::decode(bytes)
-        } else if header.format_version >= crate::PROFILE_IDENTIFIER_FORMAT_VERSION {
-            let legacy: VaultFileV3 = Self::decode(bytes)?;
-            legacy.migrate()
-        } else {
-            let legacy: LegacyVaultFile = Self::decode(bytes)?;
-            legacy.migrate()
-        }
+        Self::decode(bytes)
     }
 
     fn validate(file: &VaultFile) -> Result<(), VaultError> {
@@ -421,28 +231,74 @@ impl Vault {
         if !supported_version(file.format_version) {
             return Err(VaultError::UnsupportedVersion);
         }
-        let mut identifiers = HashSet::with_capacity(file.profiles.len());
+
+        let mut factor_ids = HashSet::with_capacity(file.factors.len());
+        let mut factor_identifiers = HashSet::with_capacity(file.factors.len());
+        for factor in &file.factors {
+            if factor.format_version != VAULT_FORMAT_VERSION {
+                return Err(VaultError::UnsupportedVersion);
+            }
+            if !factor_ids.insert(factor.id.as_str())
+                || !factor_identifiers.insert(factor.identifier.as_str())
+            {
+                return Err(VaultError::Corrupt);
+            }
+            let has_mode = factor.password_mode.is_some();
+            if has_mode != (factor.kind == FactorKind::Password) {
+                return Err(VaultError::Corrupt);
+            }
+            if factor.kind.is_functional() != factor.protection.is_some() {
+                return Err(VaultError::Corrupt);
+            }
+        }
+
+        let mut profile_identifiers = HashSet::with_capacity(file.profiles.len());
         for profile in &file.profiles {
             if profile.format_version != VAULT_FORMAT_VERSION {
                 return Err(VaultError::UnsupportedVersion);
             }
-            if !identifiers.insert(profile.identifier.as_str()) {
+            if !profile_identifiers.insert(profile.identifier.as_str()) {
                 return Err(VaultError::Corrupt);
             }
-            if profile.factors.is_empty() {
+            if profile.factor_ids.is_empty() {
                 return Err(VaultError::Corrupt);
             }
+            let mut referenced = HashSet::with_capacity(profile.factor_ids.len());
             let mut functional = 0;
-            for factor in &profile.factors {
-                if factor.kind.is_functional() != factor.protection.is_some() {
+            for factor_id in &profile.factor_ids {
+                if !referenced.insert(factor_id.as_str()) {
                     return Err(VaultError::Corrupt);
                 }
+                let factor = file
+                    .factors
+                    .iter()
+                    .find(|factor| factor.id == *factor_id)
+                    .ok_or(VaultError::Corrupt)?;
                 if factor.kind.is_functional() {
                     functional += 1;
                 }
             }
             if functional == 0 {
                 return Err(VaultError::Corrupt);
+            }
+            if profile.wrapped_shares.len() != functional {
+                return Err(VaultError::Corrupt);
+            }
+            let mut share_ids = HashSet::with_capacity(profile.wrapped_shares.len());
+            for share in &profile.wrapped_shares {
+                if !share_ids.insert(share.factor_id.as_str())
+                    || !referenced.contains(share.factor_id.as_str())
+                {
+                    return Err(VaultError::Corrupt);
+                }
+                let factor = file
+                    .factors
+                    .iter()
+                    .find(|factor| factor.id == share.factor_id)
+                    .ok_or(VaultError::Corrupt)?;
+                if !factor.kind.is_functional() {
+                    return Err(VaultError::Corrupt);
+                }
             }
         }
         Ok(())
@@ -465,6 +321,7 @@ impl Vault {
         let loaded = Self::load(&self.path)?;
         self.file = loaded.file;
         self.unlocked = None;
+        self.factor_cache.clear();
         Ok(())
     }
 
@@ -476,6 +333,10 @@ impl Vault {
         self.file.profiles.len()
     }
 
+    pub fn factor_count(&self) -> usize {
+        self.file.factors.len()
+    }
+
     pub fn entry_count(&self) -> usize {
         self.unlocked.as_ref().map_or(0, |u| u.entries.len())
     }
@@ -483,27 +344,109 @@ impl Vault {
     pub fn unlock_master(&mut self, password: &str) -> Result<(), VaultError> {
         let imk = master::recover(password, &self.file.vault_id, &self.file.master)
             .map_err(|_| VaultError::Auth)?;
+        self.factor_cache.clear();
         self.finish_unlock(imk)
     }
 
     pub fn unlock_profile(
         &mut self,
         profile_id: &str,
-        credentials: &[String],
+        credentials: &[FactorCredential],
     ) -> Result<(), VaultError> {
         let profile = self
             .file
             .profiles
             .iter()
             .find(|p| p.id == profile_id)
+            .cloned()
             .ok_or(VaultError::ProfileNotFound)?;
         if !profile.enabled {
             return Err(VaultError::Auth);
         }
+        let factor_keys = self.resolve_factor_keys(&profile.factor_ids, credentials, true)?;
         let imk = profile
-            .unlock(&self.file.vault_id, credentials)
+            .unlock(&self.file.vault_id, &factor_keys)
             .map_err(|_| VaultError::Auth)?;
-        self.finish_unlock(imk)
+        self.finish_unlock(imk)?;
+        self.cache_retained_keys(&profile.factor_ids, &factor_keys);
+        Ok(())
+    }
+
+    /// Resolve a verified key for every functional factor referenced by a
+    /// profile. Retained password factors may use the in-memory cache.
+    fn resolve_factor_keys(
+        &self,
+        factor_ids: &[String],
+        credentials: &[FactorCredential],
+        allow_cache: bool,
+    ) -> Result<HashMap<String, Key>, VaultError> {
+        let mut supplied = HashMap::with_capacity(credentials.len());
+        for credential in credentials {
+            if supplied
+                .insert(credential.factor_id.as_str(), credential.secret.as_slice())
+                .is_some()
+            {
+                return Err(VaultError::FactorCount);
+            }
+            if !factor_ids.iter().any(|id| id == &credential.factor_id) {
+                return Err(VaultError::FactorCount);
+            }
+        }
+
+        let mut keys = HashMap::new();
+        let mut used = HashSet::new();
+        for factor_id in factor_ids {
+            let factor = self
+                .file
+                .factors
+                .iter()
+                .find(|factor| factor.id == *factor_id)
+                .ok_or(VaultError::Corrupt)?;
+            if !factor.kind.is_functional() {
+                if supplied.contains_key(factor_id.as_str()) {
+                    return Err(VaultError::FactorCount);
+                }
+                continue;
+            }
+            if let Some(secret) = supplied.get(factor_id.as_str()) {
+                let key = factor
+                    .unlock_key(secret, &self.file.vault_id)
+                    .map_err(|_| VaultError::Auth)?;
+                keys.insert(factor.id.clone(), key);
+                used.insert(factor.id.as_str());
+            } else if allow_cache && factor.password_mode == Some(PasswordMode::Retained) {
+                let key = self
+                    .factor_cache
+                    .get(&factor.id)
+                    .cloned()
+                    .ok_or_else(|| VaultError::CredentialRequired(factor.identifier.clone()))?;
+                keys.insert(factor.id.clone(), key);
+            } else {
+                return Err(VaultError::CredentialRequired(factor.identifier.clone()));
+            }
+        }
+        if used.len() != supplied.len() {
+            return Err(VaultError::FactorCount);
+        }
+        Ok(keys)
+    }
+
+    fn cache_retained_keys(&mut self, factor_ids: &[String], factor_keys: &HashMap<String, Key>) {
+        for factor_id in factor_ids {
+            let Some(factor) = self
+                .file
+                .factors
+                .iter()
+                .find(|factor| factor.id == *factor_id)
+            else {
+                continue;
+            };
+            if factor.password_mode == Some(PasswordMode::Retained) {
+                if let Some(key) = factor_keys.get(&factor.id) {
+                    self.factor_cache.insert(factor.id.clone(), key.clone());
+                }
+            }
+        }
     }
 
     fn finish_unlock(&mut self, imk: Key) -> Result<(), VaultError> {
@@ -516,25 +459,16 @@ impl Vault {
         .map_err(|_| VaultError::Corrupt)?;
 
         let mut entries = HashMap::with_capacity(self.file.entries.len());
-        let legacy = self.file.format_version < crate::ENTRY_IDENTIFIER_FORMAT_VERSION;
         for encrypted in &self.file.entries {
             let aad = crypto::aad_entry(&self.file.vault_id, &encrypted.id);
             let plaintext = Zeroizing::new(
                 encryption::decrypt(&vek, &encrypted.nonce, &encrypted.ciphertext, &aad)
                     .map_err(|_| VaultError::Corrupt)?,
             );
-            let mut entry = if legacy {
-                Self::decode::<LegacyEntry>(&plaintext)?.migrate()?
-            } else {
-                let entry: Entry = Self::decode(&plaintext)?;
-                if !(crate::ENTRY_IDENTIFIER_FORMAT_VERSION..=VAULT_FORMAT_VERSION)
-                    .contains(&entry.format_version)
-                {
-                    return Err(VaultError::UnsupportedVersion);
-                }
-                entry
-            };
-            entry.format_version = VAULT_FORMAT_VERSION;
+            let entry: Entry = Self::decode(&plaintext)?;
+            if entry.format_version != VAULT_FORMAT_VERSION {
+                return Err(VaultError::UnsupportedVersion);
+            }
             if entry.id != encrypted.id {
                 return Err(VaultError::Corrupt);
             }
@@ -553,6 +487,7 @@ impl Vault {
 
     pub fn lock(&mut self) {
         self.unlocked = None;
+        self.factor_cache.clear();
     }
 
     fn unlocked(&self) -> Result<&Unlocked, VaultError> {
@@ -726,101 +661,295 @@ impl Vault {
             .ok_or(VaultError::ProfileNotFound)
     }
 
-    pub fn create_password_profile(
-        &mut self,
-        identifier: String,
-        name: String,
-        description: String,
-        password: &str,
-    ) -> Result<String, VaultError> {
-        self.create_password_profile_factors(identifier, name, description, &[password.to_string()])
+    fn factor_identifier_conflict(&self, identifier: &str, except_id: Option<&str>) -> bool {
+        self.file
+            .factors
+            .iter()
+            .any(|factor| factor.identifier == identifier && except_id != Some(factor.id.as_str()))
     }
 
-    pub fn create_password_profile_factors(
-        &mut self,
-        identifier: String,
-        name: String,
-        description: String,
-        passwords: &[String],
-    ) -> Result<String, VaultError> {
-        let kinds = vec![FactorKind::Password; passwords.len()];
-        self.create_profile_with_factors(identifier, name, description, &kinds, passwords)
+    fn factor_by_id(&self, id: &str) -> Option<&Factor> {
+        self.file.factors.iter().find(|factor| factor.id == id)
     }
 
-    /// Create a profile with an ordered list of typed factors. Only password
-    /// factors are functional; dummy factors are persisted without protection
-    /// material and never authenticate.
-    pub fn create_profile_with_factors(
+    fn factor_index(&self, id: &str) -> Option<usize> {
+        self.file.factors.iter().position(|factor| factor.id == id)
+    }
+
+    fn factor_profile_count(&self, factor_id: &str) -> usize {
+        self.file
+            .profiles
+            .iter()
+            .filter(|profile| profile.factor_ids.iter().any(|id| id == factor_id))
+            .count()
+    }
+
+    fn factor_profile_counts(&self) -> HashMap<String, usize> {
+        self.file
+            .factors
+            .iter()
+            .map(|factor| (factor.id.clone(), self.factor_profile_count(&factor.id)))
+            .collect()
+    }
+
+    pub fn add_factor(
         &mut self,
-        identifier: String,
-        name: String,
-        description: String,
-        kinds: &[FactorKind],
-        passwords: &[String],
+        input: FactorInput,
+        secret: Option<&[u8]>,
     ) -> Result<String, VaultError> {
         self.unlocked()?;
-        if kinds.is_empty() {
+        let identifier =
+            normalize_identifier(&input.identifier).ok_or(VaultError::InvalidFactorIdentifier)?;
+        if self.factor_identifier_conflict(&identifier, None) {
+            return Err(VaultError::FactorIdentifierExists);
+        }
+        let id = new_id();
+        let mut input = input;
+        input.identifier = identifier;
+        let factor = Factor::new(id.clone(), input, secret, &self.file.vault_id)?;
+        let retained_key = if factor.password_mode == Some(PasswordMode::Retained) {
+            match secret {
+                Some(secret) => Some(
+                    factor
+                        .unlock_key(secret, &self.file.vault_id)
+                        .map_err(|_| VaultError::Auth)?,
+                ),
+                None => None,
+            }
+        } else {
+            None
+        };
+        self.file.factors.push(factor);
+        self.save()?;
+        if let Some(key) = retained_key {
+            self.factor_cache.insert(id.clone(), key);
+        }
+        Ok(id)
+    }
+
+    pub fn edit_factor(
+        &mut self,
+        id: &str,
+        identifier: Option<String>,
+        name: Option<String>,
+        description: Option<String>,
+        password_mode: Option<PasswordMode>,
+    ) -> Result<(), VaultError> {
+        self.update_factor(
+            id,
+            FactorUpdate {
+                identifier,
+                name,
+                description,
+                password_mode,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn change_factor_secret(
+        &mut self,
+        id: &str,
+        old_secret: &[u8],
+        new_secret: &[u8],
+    ) -> Result<(), VaultError> {
+        self.update_factor(
+            id,
+            FactorUpdate {
+                old_secret: Some(old_secret),
+                new_secret: Some(new_secret),
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Apply metadata and/or secret changes in one operation so a failed
+    /// validation cannot leave a partially updated factor.
+    pub fn update_factor(&mut self, id: &str, update: FactorUpdate<'_>) -> Result<(), VaultError> {
+        let FactorUpdate {
+            identifier,
+            name,
+            description,
+            password_mode,
+            old_secret,
+            new_secret,
+        } = update;
+        self.unlocked()?;
+        let index = self.factor_index(id).ok_or(VaultError::FactorNotFound)?;
+        let factor = self.file.factors[index].clone();
+        if old_secret.is_some() != new_secret.is_some() {
             return Err(VaultError::FactorCount);
         }
-        let password_count = kinds.iter().filter(|kind| kind.is_functional()).count();
-        if password_count == 0 {
+
+        let new_identifier = match identifier {
+            Some(identifier) => {
+                let identifier =
+                    normalize_identifier(&identifier).ok_or(VaultError::InvalidFactorIdentifier)?;
+                if self.factor_identifier_conflict(&identifier, Some(id)) {
+                    return Err(VaultError::FactorIdentifierExists);
+                }
+                identifier
+            }
+            None => factor.identifier.clone(),
+        };
+        let new_name = name.unwrap_or_else(|| factor.name.clone());
+        let new_description = description.unwrap_or_else(|| factor.description.clone());
+        if password_mode.is_some() && factor.kind != FactorKind::Password {
+            return Err(VaultError::AuthError(auth::AuthError::InvalidFactor(
+                "only password factors use a password mode".into(),
+            )));
+        }
+        let new_mode = password_mode.or(factor.password_mode);
+        if new_mode.is_some() != (factor.kind == FactorKind::Password) {
+            return Err(VaultError::AuthError(auth::AuthError::InvalidFactor(
+                "password mode does not match factor type".into(),
+            )));
+        }
+
+        match (old_secret, new_secret) {
+            (Some(old_secret), Some(new_secret)) => {
+                if !factor.kind.is_functional() {
+                    return Err(VaultError::AuthError(auth::AuthError::UnsupportedFactor(
+                        factor.kind.to_string(),
+                    )));
+                }
+                let old_key = factor
+                    .unlock_key(old_secret, &self.file.vault_id)
+                    .map_err(|_| VaultError::Auth)?;
+                let replacement = Factor::new(
+                    factor.id.clone(),
+                    FactorInput {
+                        identifier: new_identifier,
+                        name: new_name,
+                        description: new_description,
+                        kind: factor.kind,
+                        password_mode: new_mode,
+                    },
+                    Some(new_secret),
+                    &self.file.vault_id,
+                )?;
+                let new_key = replacement
+                    .unlock_key(new_secret, &self.file.vault_id)
+                    .map_err(|_| VaultError::Auth)?;
+
+                let mut profiles = Vec::with_capacity(self.file.profiles.len());
+                for profile in &self.file.profiles {
+                    profiles.push(profile.rewrap_factor_share(
+                        &self.file.vault_id,
+                        id,
+                        &old_key,
+                        &new_key,
+                    )?);
+                }
+                self.file.profiles = profiles;
+                self.file.factors[index] = replacement;
+                if new_mode == Some(PasswordMode::Retained) {
+                    self.factor_cache.insert(id.to_string(), new_key);
+                } else {
+                    self.factor_cache.remove(id);
+                }
+            }
+            (None, None) => {
+                {
+                    let factor = &mut self.file.factors[index];
+                    factor.identifier = new_identifier;
+                    factor.name = new_name;
+                    factor.description = new_description;
+                    factor.password_mode = new_mode;
+                }
+                if new_mode == Some(PasswordMode::Session) {
+                    self.factor_cache.remove(id);
+                }
+            }
+            _ => unreachable!("secret presence was checked above"),
+        }
+
+        self.save()
+    }
+
+    pub fn delete_factor(&mut self, id: &str) -> Result<(), VaultError> {
+        self.unlocked()?;
+        let index = self.factor_index(id).ok_or(VaultError::FactorNotFound)?;
+        if self.factor_profile_count(id) > 0 {
+            return Err(VaultError::FactorInUse);
+        }
+        self.file.factors.remove(index);
+        self.factor_cache.remove(id);
+        self.save()
+    }
+
+    pub fn list_factors(&self) -> Vec<FactorSummary> {
+        let counts = self.factor_profile_counts();
+        let mut factors = self
+            .file
+            .factors
+            .iter()
+            .map(|factor| {
+                factor.summary(
+                    self.factor_cache.contains_key(&factor.id),
+                    counts.get(&factor.id).copied().unwrap_or(0),
+                )
+            })
+            .collect::<Vec<_>>();
+        factors.sort_by(|a, b| a.identifier.cmp(&b.identifier));
+        factors
+    }
+
+    /// Create a profile from existing factor entities. Credentials are bound to
+    /// factor ids; retained password factors may use the in-memory cache.
+    pub fn create_profile(
+        &mut self,
+        identifier: String,
+        name: String,
+        description: String,
+        factor_ids: &[String],
+        credentials: &[FactorCredential],
+    ) -> Result<String, VaultError> {
+        self.unlocked()?;
+        if factor_ids.is_empty() {
+            return Err(VaultError::FactorCount);
+        }
+        let mut seen = HashSet::with_capacity(factor_ids.len());
+        for factor_id in factor_ids {
+            if !seen.insert(factor_id.as_str()) {
+                return Err(VaultError::FactorCount);
+            }
+        }
+        let factors = factor_ids
+            .iter()
+            .map(|id| {
+                self.factor_by_id(id)
+                    .cloned()
+                    .ok_or(VaultError::FactorNotFound)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if !factors.iter().any(|factor| factor.kind.is_functional()) {
             return Err(VaultError::NoFunctionalFactor);
-        }
-        if passwords.len() != password_count {
-            return Err(VaultError::FactorCount);
         }
         let identifier =
             normalize_identifier(&identifier).ok_or(VaultError::InvalidProfileIdentifier)?;
         if self.profile_identifier_conflict(&identifier) {
             return Err(VaultError::ProfileIdentifierExists);
         }
+        let factor_keys = self.resolve_factor_keys(factor_ids, credentials, true)?;
         let id = new_id();
-        let profile = {
-            let unlocked = self.unlocked()?;
-            Profile::create_with_factors(
-                ProfileInput {
-                    id: id.clone(),
-                    identifier,
-                    name,
-                    description,
-                },
-                &self.file.vault_id,
-                &unlocked.imk,
-                kinds,
-                passwords,
-            )?
-        };
+        let imk = self.unlocked()?.imk.clone();
+        let profile = Profile::create(
+            ProfileInput {
+                id: id.clone(),
+                identifier,
+                name,
+                description,
+            },
+            &self.file.vault_id,
+            &imk,
+            &factors,
+            &factor_keys,
+        )?;
         self.file.profiles.push(profile);
         self.save()?;
+        self.cache_retained_keys(factor_ids, &factor_keys);
         Ok(id)
-    }
-
-    pub fn change_profile_password(
-        &mut self,
-        id: &str,
-        old_password: &str,
-        new_password: &str,
-    ) -> Result<(), VaultError> {
-        self.unlocked()?;
-        let updated = {
-            let profile =
-                manager::find(&self.file.profiles, id).ok_or(VaultError::ProfileNotFound)?;
-            profile.change_password(&self.file.vault_id, old_password, new_password)?
-        };
-        if let Some(slot) = self.file.profiles.iter_mut().find(|p| p.id == id) {
-            *slot = updated;
-        }
-        self.save()
-    }
-
-    pub fn change_profile_password_by_identifier(
-        &mut self,
-        identifier: &str,
-        old_password: &str,
-        new_password: &str,
-    ) -> Result<(), VaultError> {
-        let id = self.profile_id_for_identifier(identifier)?;
-        self.change_profile_password(&id, old_password, new_password)
     }
 
     pub fn delete_profile(&mut self, id: &str) -> Result<(), VaultError> {
@@ -866,7 +995,13 @@ impl Vault {
     }
 
     pub fn list_profiles(&self) -> Vec<ProfileSummary> {
-        self.file.profiles.iter().map(Profile::summary).collect()
+        let cached_ids = self.factor_cache.keys().cloned().collect::<HashSet<_>>();
+        let counts = self.factor_profile_counts();
+        self.file
+            .profiles
+            .iter()
+            .map(|profile| profile.summary(&self.file.factors, &cached_ids, &counts))
+            .collect()
     }
 
     pub fn save(&mut self) -> Result<(), VaultError> {
@@ -912,6 +1047,7 @@ impl Vault {
         persistence::write_atomic(&self.path, &bytes)?;
         self.file = file;
         self.unlocked = None;
+        self.factor_cache.clear();
         Ok(())
     }
 }

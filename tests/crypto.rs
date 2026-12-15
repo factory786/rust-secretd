@@ -61,6 +61,30 @@ fn kdf_is_deterministic_and_salt_sensitive() {
 }
 
 #[test]
+fn kdf_rejects_unbounded_parameters() {
+    let salt = [1u8; SALT_LEN];
+    for params in [
+        KdfParams {
+            m_cost: 2_000_000,
+            t_cost: 1,
+            p_cost: 1,
+        },
+        KdfParams {
+            m_cost: 16,
+            t_cost: 0,
+            p_cost: 1,
+        },
+        KdfParams {
+            m_cost: 16,
+            t_cost: 1,
+            p_cost: 0,
+        },
+    ] {
+        assert!(kdf::derive_key("pw", &salt, &params).is_err());
+    }
+}
+
+#[test]
 fn nonces_are_unique_per_encryption() {
     let key = Key::generate();
     let (nonce1, ciphertext1) = encryption::encrypt(&key, b"same", b"aad").unwrap();

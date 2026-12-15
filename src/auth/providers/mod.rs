@@ -7,7 +7,7 @@
 
 pub mod password;
 
-use super::profile::FactorKind;
+use super::factor::FactorKind;
 
 pub trait AuthProvider {
     fn kind(&self) -> FactorKind;

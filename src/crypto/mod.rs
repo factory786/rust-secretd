@@ -69,10 +69,14 @@ pub fn aad_profile_imk(vault_id: &[u8], profile_id: &str) -> Vec<u8> {
     aad(vault_id, b"profile-imk", Some(profile_id))
 }
 
-pub fn aad_profile_share(vault_id: &[u8], profile_id: &str, index: usize) -> Vec<u8> {
+pub fn aad_profile_share(vault_id: &[u8], profile_id: &str, factor_id: &str) -> Vec<u8> {
     aad(
         vault_id,
-        format!("profile-share-{index}").as_bytes(),
-        Some(profile_id),
+        b"profile-share",
+        Some(&format!("{profile_id}/{factor_id}")),
     )
+}
+
+pub fn aad_factor_verifier(vault_id: &[u8], factor_id: &str) -> Vec<u8> {
+    aad(vault_id, b"factor-verifier", Some(factor_id))
 }

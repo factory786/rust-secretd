@@ -255,7 +255,7 @@ Examples:
 | Change VEK | Re-encrypt vault contents |
 | Change IMK | Rewrap VEK and all profile/master wrappers |
 
-Changing a profile password shall not require re-encryption of vault entries.
+Changing a factor secret shall not require re-encryption of vault entries.
 
 Changing IMK may require rewrapping dependent keys, but should not require re-encrypting entries if VEK remains unchanged.
 
@@ -349,15 +349,17 @@ Adding, modifying, disabling or removing one profile must not affect other profi
 
 ## 4.4 Multi-Factor Profile Construction
 
-A profile containing multiple functional factors must require all functional
-factors. Dummy factors contribute no share and are not required at unlock.
+A profile references an ordered list of vault-level factor entities. A profile
+containing multiple functional factors must require all of them. Non-functional
+factors contribute no share and are not required at unlock.
 
-For example, once fingerprint support is functional:
+For example, with a password factor and a future hardware-backed fingerprint
+factor:
 
 ```text
 Profile 2:
 
-    Password
+    Password factor
         |
         v
     Password-derived key
@@ -365,7 +367,7 @@ Profile 2:
         v
     Recover authentication share 1
 
-    Fingerprint
+    Fingerprint factor
         |
         v
     Hardware/OS-protected key
@@ -382,9 +384,9 @@ Profile 2:
     Unwrap IMK
 ```
 
-Until a factor type is functional, it is persisted as a dummy descriptor, does
-not participate in secret sharing, and is skipped during unlock. A profile with
-only dummy factors is invalid.
+Until a provider is functional, the corresponding factor is persisted with
+metadata only, does not participate in secret sharing, and is skipped during
+unlock. A profile with only non-functional factors is invalid.
 
 The implementation should use an established secret-sharing mechanism for combining factor-protected key shares.
 
@@ -402,10 +404,25 @@ Password authentication shall:
 - Derive keys using Argon2id.
 - Use independent salts and parameters.
 - Never persist plaintext passwords.
+- Store an authenticated verifier encrypted under the password-derived key.
 - Zeroize temporary password buffers.
-- Support password changes without vault re-encryption.
+- Support factor secret changes without vault re-encryption by rewrapping the
+  affected profile shares.
 
-## 4.6 Fingerprint Provider
+Password factors support two retention modes:
+
+- `retained`: the daemon may cache the derived factor key in memory while the
+  vault is unlocked.
+- `session`: the factor key is never cached; the password is required whenever
+  the factor is used.
+
+## 4.6 File Provider
+
+A file factor derives its key from the bytes of a user-selected file using
+Argon2id with an independent salt. The file content is never persisted. The
+factor stores only its salt, KDF parameters, and an authenticated verifier.
+
+## 4.7 Fingerprint Provider
 
 Fingerprint authentication shall integrate with supported OS or hardware authentication mechanisms.
 
@@ -413,7 +430,10 @@ Fingerprint data shall never be used directly as encryption key material.
 
 The provider should authorize access to a hardware-protected secret or key share.
 
-## 4.7 Bluetooth Provider
+Fingerprint factors are persisted as non-functional metadata until a real
+provider is implemented.
+
+## 4.8 Bluetooth Provider
 
 Bluetooth proximity shall be combined with cryptographic device authentication.
 
@@ -428,7 +448,10 @@ Requirements:
 
 Bluetooth presence alone shall not constitute authentication.
 
-## 4.8 Authentication Provider Interface
+Bluetooth factors are persisted as non-functional metadata until a real
+provider is implemented.
+
+## 4.9 Authentication Provider Interface
 
 All authentication mechanisms shall implement a common abstraction.
 
@@ -475,16 +498,14 @@ AuthenticationProfile
     +-- Name
     +-- Description
     +-- Enabled
-    +-- Factors
+    +-- Factor IDs (ordered references)
     |    |
-    |    +-- Factor 1
-    |    |    +-- Kind (password | bluetooth | fido | fingerprint)
-    |    |    +-- Functional
-    |    |    +-- Salt (functional only)
-    |    |    +-- KDF Parameters (functional only)
-    |    |    +-- Wrapped Share (functional only)
+    |    +-- Factor ID 1
+    |    +-- Factor ID N
+    |
+    +-- Wrapped Factor Shares
     |    |
-    |    +-- Factor N
+    |    +-- Factor ID -> Wrapped Share (functional factors only)
     |
     +-- Wrapped Profile KEK
     +-- Wrapped IMK
@@ -504,47 +525,77 @@ No plaintext passwords or raw biometric data shall be stored.
 
 ### Factor Entity
 
-Each profile contains an ordered list of `Factor` records. A factor has a
-`kind` and, only when functional, a `FactorProtection`.
+Factors are stored as vault-level entities, independently of profiles. A factor
+has an internal id, a user-supplied identifier, a name, a description, a kind,
+and, only when functional, a `FactorProtection`.
 
 | Kind | Functional initially | Key material |
 |---|---|---|
-| `password` | yes | salt, KDF parameters, wrapped share |
-| `bluetooth` | no (dummy) | none |
-| `fido` | no (dummy) | none |
-| `fingerprint` | no (dummy) | none |
+| `password` | yes | salt, KDF parameters, authenticated verifier |
+| `file` | yes | salt, KDF parameters, authenticated verifier |
+| `bluetooth` | no | none (provider pending) |
+| `fingerprint` | no | none (provider pending) |
 
-Only password factors participate in secret sharing. `n` password factors split
-the profile KEK into `n` shares, and every share is required (AND). Dummy
-factors are persisted so the profile shape is explicit, but they are skipped
-during unlock and are never treated as authentication. A profile with no
-password factor is invalid and shall be rejected at creation and load time.
-Adding a dummy factor never changes the number of password shares or weakens
-the wrapped IMK.
+Password factors also carry a retention mode:
 
-## 5.2 Profile Lifecycle
+- `retained`: the derived factor key may be cached in daemon memory while the
+  vault is unlocked.
+- `session`: the factor key is never cached.
+
+The factor verifier is a random check value wrapped with the factor-derived key
+under associated data binding the vault id and factor id. Successful verifier
+unwrapping proves that the supplied password or file content produced the
+correct factor key before any profile share is touched.
+
+Profiles reference factor ids and store one wrapped profile-KEK share per
+functional factor. `n` functional factors split the profile KEK into `n` shares,
+and every share is required (AND). Non-functional factors are persisted in the
+profile reference list but are skipped during unlock and are never treated as
+authentication. A profile with no functional factor is invalid and shall be
+rejected at creation and load time.
+
+Deleting a factor that is referenced by any profile is rejected. Changing a
+factor's secret rewraps every affected profile share with the new factor key;
+changing only its identifier, name, description, or retention mode does not
+alter any wrapped key material.
+
+## 5.2 Factor Lifecycle
+
+Supported operations:
+
+- Add factor.
+- Edit factor metadata.
+- Change factor secret.
+- Delete factor.
+- List factors.
+- Locate a factor by system id or user-supplied identifier.
+
+Add shall validate the identifier like an entry identifier and enforce
+uniqueness within the vault. Password and file factors require a non-empty
+secret at creation. Bluetooth and fingerprint factors require no secret and are
+marked non-functional.
+
+Delete shall reject factors referenced by any profile.
+
+## 5.3 Profile Lifecycle
 
 Supported operations:
 
 - Create profile.
 - Load profile.
 - Locate profile by system id or user-supplied identifier.
-- Edit profile.
 - Enable profile.
 - Disable profile.
 - Delete profile.
-- Replace authentication method.
-- Change profile password.
-- Add authentication factor.
-- Remove authentication factor.
 - Revoke profile.
+- Edit a referenced factor to change authentication material.
 
 Create shall validate that the user-supplied identifier is non-empty, free of
-control characters, and unique within the vault. Create shall also require at
-least one functional (password) factor and enough password credentials for
-every password factor.
+control characters, and unique within the vault. Create shall require an
+ordered list of existing factor identifiers, at least one functional factor, and
+a credential (or cached retained factor key) for every functional factor.
 
-## 5.3 Profile Independence
+## 5.4 Profile Independence
 
 Every profile shall be independently recoverable and revocable.
 
@@ -572,7 +623,7 @@ Before deleting or replacing authentication material, the daemon must verify tha
 
 The final recovery wrapper must never be removed accidentally.
 
-## 5.4 Profile Persistence
+## 5.5 Profile Persistence
 
 Profiles may be stored:
 
@@ -630,15 +681,11 @@ HashMap<String, SecretValue>
 The exact serialization format must support versioning and validation.
 
 Adding the user-supplied identifier changed the serialized entry layout. The
-container format version was bumped to 2 for entry identifiers, to 3 for
-profile identifiers, and to 4 for typed factor entities. Vaults written with
-earlier format versions are still readable: legacy entries are decoded with
-their original layout and migrated in memory, using the system-generated entry
-id as the initial identifier, and legacy profiles likewise use their
-system-generated profile id as the initial identifier. Version 1 and 2 profile
-factors are migrated to password factors; version 3 profile factors are
-migrated to typed `Factor` records. The migrated container is rewritten as the
-current version on the next save.
+container format version is now 5, which stores first-class factor entities and
+profiles that reference factor ids. Backward compatibility with earlier vault
+formats is intentionally not provided: a vault written by an earlier format
+version is rejected with `unsupported vault format version`. The format version
+is bound to the schema so future changes can be introduced explicitly.
 
 ## 6.2 Entry Operations
 
@@ -1036,7 +1083,8 @@ The protocol shall support:
 - List entries.
 - Add profile.
 - Delete profile.
-- Edit profile.
+- Enable profile.
+- Disable profile.
 - List profiles.
 - Save.
 - Backup.
@@ -1410,10 +1458,10 @@ Deliverable: Multiple independently usable password profiles.
 ## Phase 6 — Profile Management
 
 - Add profiles.
-- Edit profiles.
 - Delete profiles.
 - Enable/disable profiles.
-- Replace credentials.
+- Edit factor metadata.
+- Replace factor secrets.
 - Revoke profiles.
 - Validate profile independence.
 

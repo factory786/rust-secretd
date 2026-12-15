@@ -4,7 +4,7 @@ use crate::crypto::{
 };
 
 use super::AuthProvider;
-use crate::auth::profile::FactorKind;
+use crate::auth::factor::FactorKind;
 
 pub struct PasswordProvider;
 

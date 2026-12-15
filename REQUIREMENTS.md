@@ -121,43 +121,63 @@ Authentication logic:
 - Profile configuration shall support adding and removing authentication methods.
 - Profiles shall be dynamically added, edited, enabled, disabled and deleted during a daemon session.
 
-### Factor Entity
+### Factor Entities
 
-Each profile shall declare an ordered list of authentication factors. Every
-factor shall have a type:
+Authentication factors shall be first-class vault entities, independent of
+profiles. Each factor shall have:
 
-- `password`
-- `bluetooth`
-- `fido`
-- `fingerprint`
+- A system-generated internal id.
+- A user-supplied identifier that is unique within the vault.
+- A name and optional description.
+- A type: `password`, `file`, `bluetooth`, or `fingerprint`.
+- For password factors, a password retention mode: `retained` or `session`.
 
-Only the password factor is functional in the initial implementation. The
-`bluetooth`, `fido` and `fingerprint` types are accepted and persisted as dummy
-descriptors: they carry no cryptographic material, do not authenticate, and
-cannot unlock a profile. They exist so profiles can be configured with their
-intended final shape and so the persistent model can evolve without another
-layout change.
+Password retention modes:
+
+- `retained`: the daemon may cache the factor's derived key in memory while the
+  vault is unlocked, so the same factor can be reused without re-prompting
+  during that unlocked session.
+- `session`: the factor key shall not be cached; the password shall be supplied
+  whenever the factor is used.
+
+Neither mode shall persist the password itself. A password factor shall persist
+only its salt, KDF parameters, and an authenticated verifier encrypted under the
+password-derived key.
+
+A file factor shall derive its key from the bytes of a user-selected file. Only
+the salt, KDF parameters, and authenticated verifier shall be persisted; the
+file content shall never be stored in the vault.
+
+Bluetooth and fingerprint factors shall be persisted and may be referenced by
+profiles, but they shall be non-functional until a real provider is implemented.
+They shall not be reported as functional and shall never be treated as
+authentication. A profile containing only non-functional factors shall be
+rejected.
 
 Factor rules:
 
-1. A profile shall contain at least one functional (password) factor.
-2. All functional factors within a profile shall be required (AND).
-3. Dummy factors shall be ignored during unlock and shall never be treated as
-   authentication.
-4. Adding dummy factors shall not weaken the wrapped IMK or reduce the number
-   of password factors required.
-5. The daemon and CLI shall label dummy factors as non-functional; they shall
-   not be reported as implemented authentication methods.
-6. A profile containing only dummy factors shall be rejected.
+1. A profile shall reference an ordered list of existing factor identifiers.
+2. Every referenced factor shall be unique within the profile.
+3. A profile shall contain at least one functional factor.
+4. All functional factors within a profile shall be required (AND).
+5. Non-functional factors shall be ignored during unlock and shall not consume
+   credentials.
+6. Factor identifiers shall be validated like entry identifiers: non-empty,
+   free of control characters, and within the configured length limit.
+7. Deleting a factor referenced by any profile shall be rejected.
+8. Changing a factor's secret shall rewrap the affected profile shares without
+   re-encrypting vault entries. Changing a factor's identifier, name, or
+   description shall not alter any wrapped key material.
 
 Examples:
 
-- Profile 1: Password 1.
-- Profile 2: Password 2 AND Fingerprint 2 (fingerprint is dummy today; only
-  the passwords are enforced).
-- Profile 3: Fingerprint 1 (rejected initially because no functional factor).
-- Profile 4: Password 3 AND Bluetooth proximity (Bluetooth is dummy today;
-  only the passwords are enforced).
+- Factor 1: password, retained.
+- Factor 2: file content.
+- Factor 3: fingerprint (non-functional until a provider exists).
+- Profile 1: Factor 1.
+- Profile 2: Factor 1 AND Factor 3 (only Factor 1 is enforced today).
+- Profile 3: Factor 2 AND Factor 3.
+- Profile 4: Factor 3 only (rejected because no functional factor exists).
 
 Successful authentication through any enabled profile shall permit recovery of the IMK and subsequent vault unlocking.
 
@@ -197,17 +217,21 @@ Persistent profile records shall contain:
 - Encrypted IMK or equivalent wrapped key material.
 - Required cryptographic metadata.
 
-Each persisted factor shall record its type. Functional factors shall also
-record their protection material; dummy factors shall record only their type
-and shall have no salt, KDF parameters, or wrapped share.
+Factor entities and profiles shall be persisted separately. A profile shall
+store the internal ids of its referenced factors and one wrapped profile-KEK
+share per functional factor. It shall not embed factor definitions.
+
+Each factor entity shall record its type and, for functional factors, its salt,
+KDF parameters, and authenticated verifier. Non-functional factors shall record
+only their type and metadata.
 
 Each profile shall carry a user-supplied identifier in addition to the
 system-generated internal profile id. The identifier shall:
 
 1. Be chosen by the user and stored with the profile.
 2. Be unique within the vault.
-3. Be usable to locate a profile exactly for enable, disable, delete,
-   password change, and session unlock.
+3. Be usable to locate a profile exactly for enable, disable, delete, and
+   session unlock.
 4. Be validated like entry identifiers: non-empty, free of control characters,
    and within the configured length limit.
 
@@ -215,13 +239,9 @@ Changing a profile identifier shall not alter its wrapped key material, its
 internal profile id, or any other profile. Profiles shall remain independently
 recoverable and revocable.
 
-Passwords shall never be persisted in plaintext.
-
-Password-based profiles shall persist only the necessary key-derivation parameters and encrypted key material.
-
-When a password is not available from the current session, the user shall be prompted to provide it during authentication.
-
-Hardware-backed profiles shall persist credential references and required wrapped key material, not raw biometric information.
+Passwords and file contents shall never be persisted in plaintext. Functional
+factors shall persist only the necessary key-derivation parameters, the
+authenticated verifier, and encrypted profile key shares.
 
 Profile persistence shall support:
 
@@ -285,8 +305,13 @@ Support commands for:
 - Delete entry.
 - Get entry.
 - Search entries.
+- Add factor.
+- Edit factor.
+- Delete factor.
+- List factors.
 - Add profile.
-- Edit profile.
+- Enable profile.
+- Disable profile.
 - Delete profile.
 - List profiles.
 - Save and load vault.

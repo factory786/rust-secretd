@@ -24,6 +24,9 @@ The central design idea is:
   and attribute key/value pairs, all over decrypted in-memory entries.
 - **Layered key hierarchy** — MASTERKEYS → Master KEK → INTERNALMASTERKEY (IMK)
   → Vault Encryption Key (VEK) → encrypted entries.
+- **Reusable authentication factors** — password, file, Bluetooth and
+  fingerprint factors are vault-level entities with user-supplied unique
+  identifiers. Profiles reference existing factors instead of embedding them.
 - **Independent authentication profiles** — every enabled profile can recover
   the same IMK using OR logic; multiple functional factors within one profile
   use AND logic. Profiles also carry a user-supplied unique identifier for
@@ -34,7 +37,7 @@ The central design idea is:
 - **Secure IPC** — versioned, length-prefixed protocol over a
   permission-restricted Unix socket with peer-credential verification.
 - **CLI management** — initialize, run/control the daemon, manage entries,
-  profiles, and vault persistence.
+  factors, profiles, and vault persistence.
 - **Encrypted backup and restore**.
 
 ## Architecture at a glance
@@ -43,7 +46,9 @@ The central design idea is:
 MASTERKEYS ──Argon2id──> Master KEK ──AEAD──> wrapped IMK
                                               IMK ──AEAD──> wrapped VEK
                                               VEK ──AEAD──> encrypted entries
-Each profile: profile KEK (factor-derived) ──AEAD──> wrapped IMK
+Factor secret ──Argon2id──> factor key ──AEAD──> factor verifier
+Each profile: random profile KEK split n-of-n across functional factors;
+              profile KEK ──AEAD──> wrapped IMK
 ```
 
 The system is split into independent subsystems:
@@ -52,7 +57,7 @@ The system is split into independent subsystems:
 |---|---|
 | `crypto` | Key generation, KDFs, AEAD, key wrapping, secret sharing |
 | `vault` | Entries, encrypted container format, persistence |
-| `auth` | MASTERKEYS, profiles, authentication providers |
+| `auth` | MASTERKEYS, factors, profiles, authentication providers |
 | `daemon` | Process lifecycle, session state, locking |
 | `ipc` | Unix socket transport and versioned protocol |
 | `cli` | User-facing command interface |
@@ -124,25 +129,58 @@ secretd entry get --identifier work-mail          # prints only the secret to st
 secretd entry list
 secretd entry search --identifier work-mail
 secretd entry search --key env --value production
-secretd profile add --identifier laptop --name laptop --factor password
-secretd profile add --identifier phone --name phone --factor password --factor bluetooth
+
+# Factors are reusable vault-level entities with unique identifiers.
+secretd factor add --identifier laptop-pw --name "Laptop password" \
+  --kind password --password-mode retained
+secretd factor add --identifier recovery-file --name "Recovery file" \
+  --kind file --file ~/recovery.key
+secretd factor add --identifier phone-finger --name "Phone fingerprint" \
+  --kind fingerprint
+secretd factor list
+
+# Profiles reference existing factors by identifier.
+secretd profile add --identifier laptop --name laptop --factor laptop-pw
+secretd profile add --identifier phone --name phone \
+  --factor laptop-pw --factor phone-finger
+secretd profile add --identifier file-profile --name file-profile \
+  --factor recovery-file
 secretd profile list
 secretd lock
 secretd unlock --profile-identifier laptop
+secretd unlock --profile-identifier file-profile \
+  --factor-file recovery-file=~/recovery.key
+secretd factor edit --identifier laptop-pw --password
+secretd profile delete --identifier phone
+secretd factor delete --identifier phone-finger
 secretd server stop
 ```
 
-Every entry and profile requires a unique `--identifier`. Retrieval, edit and
-deletion can locate an entry either by its system id (printed by `entry
-add`/`entry list`) or by `--identifier`. Search accepts a free-text query plus
-optional `--identifier`, `--key` and `--value` filters. Profiles can likewise be
-managed and unlocked by `--identifier` or by their system id.
+Every entry, factor and profile requires a unique `--identifier`. Retrieval,
+edit and deletion can locate an entry either by its system id (printed by
+`entry add`/`entry list`) or by `--identifier`. Search accepts a free-text
+query plus optional `--identifier`, `--key` and `--value` filters. Profiles and
+factors can likewise be managed by `--identifier` or by their system id.
 
-Profiles declare typed factors with repeatable `--factor` flags. Supported
-types are `password`, `bluetooth`, `fido` and `fingerprint`. Only `password`
-factors are functional today; the others are stored as clearly marked dummy
-factors and never authenticate. A profile must include at least one `password`
-factor. The legacy `--factors N` shorthand creates `N` password factors.
+Factors support the kinds `password`, `file`, `bluetooth` and `fingerprint`.
+Password factors have a retention mode:
+
+- `retained` caches the derived factor key in daemon memory while the vault is
+  unlocked, so the factor can be reused without re-prompting during that
+  unlocked session.
+- `session` never caches the factor key; the password is required whenever the
+  factor is used.
+
+Neither mode stores the password itself. Password and file factors store only
+an Argon2id salt, KDF parameters and an authenticated verifier. File factors
+derive their key from the file bytes; the file content is never stored. For
+unlock, pass file factors with repeatable
+`--factor-file <factor-identifier>=<path>` or answer the path prompt.
+
+Bluetooth and fingerprint factors can be created and referenced by profiles,
+but they are non-functional until real providers are implemented. They are
+never treated as authentication, and a profile must contain at least one
+functional password or file factor.
 
 Passwords are read from a terminal without echo and are never accepted as
 command-line arguments. `secretd unlock --gui` uses an in-process graphical

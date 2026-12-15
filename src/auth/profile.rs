@@ -1,69 +1,21 @@
-use std::fmt;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::crypto::{
     self,
-    kdf::{self, KdfParams},
     key_wrapping::{self, WrappedKey},
-    secret_sharing, Key, SALT_LEN,
+    secret_sharing, Key,
 };
 
+use super::factor::{Factor, FactorSummary};
 use super::AuthError;
 
-/// Type of authentication factor declared by a profile.
-///
-/// Only [`FactorKind::Password`] is functional. The other kinds are persisted
-/// as dummy descriptors so profiles can declare their intended shape; they
-/// carry no key material and never authenticate.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum FactorKind {
-    Password,
-    Bluetooth,
-    Fido,
-    Fingerprint,
-}
-
-impl FactorKind {
-    pub fn is_functional(self) -> bool {
-        matches!(self, FactorKind::Password)
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            FactorKind::Password => "password",
-            FactorKind::Bluetooth => "bluetooth",
-            FactorKind::Fido => "fido",
-            FactorKind::Fingerprint => "fingerprint",
-        }
-    }
-}
-
-impl fmt::Display for FactorKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Cryptographic material for a functional password factor.
+/// A profile-KEK share wrapped by one functional factor's key.
 #[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct FactorProtection {
-    pub salt: Vec<u8>,
-    pub kdf: KdfParams,
+pub struct WrappedFactorShare {
+    pub factor_id: String,
     pub wrapped_share: WrappedKey,
-}
-
-/// A declared authentication factor. Dummy factors have no protection.
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct Factor {
-    pub kind: FactorKind,
-    pub protection: Option<FactorProtection>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct FactorSummary {
-    pub kind: FactorKind,
-    pub functional: bool,
 }
 
 /// A session authentication profile. Each profile independently wraps the same
@@ -77,7 +29,10 @@ pub struct Profile {
     pub name: String,
     pub description: String,
     pub enabled: bool,
-    pub factors: Vec<Factor>,
+    /// Ordered references to vault-level factor entities.
+    pub factor_ids: Vec<String>,
+    /// One wrapped profile-KEK share per functional factor.
+    pub wrapped_shares: Vec<WrappedFactorShare>,
     pub wrapped_imk: WrappedKey,
     pub format_version: u16,
 }
@@ -102,65 +57,14 @@ pub struct ProfileInput {
 }
 
 impl Profile {
-    /// Create a single-factor password profile that wraps `imk` with a fresh
-    /// random profile KEK.
-    pub fn create_password(
-        id: String,
-        identifier: String,
-        name: String,
-        description: String,
-        vault_id: &[u8],
-        imk: &Key,
-        password: &str,
-    ) -> Result<Self, AuthError> {
-        Self::create_password_factors(
-            id,
-            identifier,
-            name,
-            description,
-            vault_id,
-            imk,
-            &[password.to_string()],
-        )
-    }
-
-    /// Create a profile containing only password factors. Every password is
-    /// required (AND) to reconstruct the profile KEK.
-    pub fn create_password_factors(
-        id: String,
-        identifier: String,
-        name: String,
-        description: String,
-        vault_id: &[u8],
-        imk: &Key,
-        passwords: &[String],
-    ) -> Result<Self, AuthError> {
-        let kinds = vec![FactorKind::Password; passwords.len()];
-        Self::create_with_factors(
-            ProfileInput {
-                id,
-                identifier,
-                name,
-                description,
-            },
-            vault_id,
-            imk,
-            &kinds,
-            passwords,
-        )
-    }
-
-    /// Create a profile with an ordered list of typed factors.
-    ///
-    /// Only password factors are functional and receive shares of the profile
-    /// KEK. Dummy factors are stored without protection material and are
-    /// skipped during unlock. At least one password factor is required.
-    pub fn create_with_factors(
+    /// Create a profile from existing factor entities. `factor_keys` must
+    /// contain a verified key for every functional factor.
+    pub fn create(
         input: ProfileInput,
         vault_id: &[u8],
         imk: &Key,
-        kinds: &[FactorKind],
-        passwords: &[String],
+        factors: &[Factor],
+        factor_keys: &HashMap<String, Key>,
     ) -> Result<Self, AuthError> {
         let ProfileInput {
             id,
@@ -168,50 +72,46 @@ impl Profile {
             name,
             description,
         } = input;
-        if kinds.is_empty() {
+        if factors.is_empty() {
             return Err(AuthError::FactorCount);
         }
-        let password_count = kinds.iter().filter(|kind| kind.is_functional()).count();
-        if password_count == 0 {
+
+        let mut seen = HashSet::with_capacity(factors.len());
+        for factor in factors {
+            if !seen.insert(factor.id.as_str()) {
+                return Err(AuthError::InvalidFactor(format!(
+                    "duplicate factor '{}'",
+                    factor.identifier
+                )));
+            }
+        }
+
+        let functional = factors
+            .iter()
+            .filter(|factor| factor.kind.is_functional())
+            .collect::<Vec<_>>();
+        if functional.is_empty() {
             return Err(AuthError::NoFunctionalFactor);
-        }
-        if passwords.len() != password_count {
-            return Err(AuthError::FactorCount);
         }
 
         let profile_kek = Key::generate();
         let wrapped_imk =
             key_wrapping::wrap(&profile_kek, imk, &crypto::aad_profile_imk(vault_id, &id))?;
-
-        let shares = secret_sharing::split(&profile_kek, password_count)?;
-        let mut factors = Vec::with_capacity(kinds.len());
-        let mut password_index = 0;
-        for (index, kind) in kinds.iter().copied().enumerate() {
-            if kind.is_functional() {
-                let password = &passwords[password_index];
-                let salt = crypto::random_bytes::<SALT_LEN>().to_vec();
-                let kdf_params = KdfParams::default();
-                let factor_key = kdf::derive_key(password, &salt, &kdf_params)?;
-                let wrapped_share = key_wrapping::wrap(
-                    &factor_key,
-                    &shares[password_index],
-                    &crypto::aad_profile_share(vault_id, &id, index),
-                )?;
-                password_index += 1;
-                factors.push(Factor {
-                    kind,
-                    protection: Some(FactorProtection {
-                        salt,
-                        kdf: kdf_params,
-                        wrapped_share,
-                    }),
-                });
-            } else {
-                factors.push(Factor {
-                    kind,
-                    protection: None,
-                });
-            }
+        let shares = secret_sharing::split(&profile_kek, functional.len())?;
+        let mut wrapped_shares = Vec::with_capacity(functional.len());
+        for (factor, share) in functional.iter().zip(shares.iter()) {
+            let factor_key = factor_keys.get(&factor.id).ok_or_else(|| {
+                AuthError::InvalidFactor(format!("missing key for factor '{}'", factor.identifier))
+            })?;
+            let wrapped_share = key_wrapping::wrap(
+                factor_key,
+                share,
+                &crypto::aad_profile_share(vault_id, &id, &factor.id),
+            )?;
+            wrapped_shares.push(WrappedFactorShare {
+                factor_id: factor.id.clone(),
+                wrapped_share,
+            });
         }
 
         Ok(Self {
@@ -220,60 +120,41 @@ impl Profile {
             name,
             description,
             enabled: true,
-            factors,
+            factor_ids: factors.iter().map(|factor| factor.id.clone()).collect(),
+            wrapped_shares,
             wrapped_imk,
             format_version: crate::VAULT_FORMAT_VERSION,
         })
     }
 
-    /// Authenticate every functional factor (AND), recover the profile KEK, and
-    /// unwrap the IMK. Dummy factors are ignored. All failures map to a single
-    /// `InvalidCredentials` to avoid an authentication oracle.
-    pub fn unlock(&self, vault_id: &[u8], credentials: &[String]) -> Result<Key, AuthError> {
-        if !(crate::MIN_SUPPORTED_VAULT_FORMAT_VERSION..=crate::VAULT_FORMAT_VERSION)
-            .contains(&self.format_version)
-        {
+    /// Recover the IMK from a complete set of verified factor keys.
+    pub fn unlock(
+        &self,
+        vault_id: &[u8],
+        factor_keys: &HashMap<String, Key>,
+    ) -> Result<Key, AuthError> {
+        if self.format_version != crate::VAULT_FORMAT_VERSION {
             return Err(AuthError::UnsupportedVersion);
         }
         if !self.enabled {
             return Err(AuthError::Disabled);
         }
-
-        let functional: Vec<(usize, &Factor)> = self
-            .factors
-            .iter()
-            .enumerate()
-            .filter(|(_, factor)| factor.kind.is_functional())
-            .collect();
-        if credentials.len() != functional.len() {
-            return Err(AuthError::FactorCount);
+        if self.wrapped_shares.is_empty() {
+            return Err(AuthError::NoFunctionalFactor);
         }
 
-        let mut shares = Vec::with_capacity(functional.len());
-        for ((index, factor), credential) in functional.into_iter().zip(credentials) {
-            let protection = factor
-                .protection
-                .as_ref()
-                .ok_or(AuthError::InvalidCredentials)?;
-            match factor.kind {
-                FactorKind::Password => {
-                    let factor_key =
-                        kdf::derive_key(credential, &protection.salt, &protection.kdf)?;
-                    let share = key_wrapping::unwrap(
-                        &factor_key,
-                        &protection.wrapped_share,
-                        &crypto::aad_profile_share(vault_id, &self.id, index),
-                    )
-                    .map_err(|_| AuthError::InvalidCredentials)?;
-                    shares.push(share);
-                }
-                _ => {
-                    return Err(AuthError::Unsupported(format!(
-                        "factor '{}' is not functional",
-                        factor.kind
-                    )))
-                }
-            }
+        let mut shares = Vec::with_capacity(self.wrapped_shares.len());
+        for wrapped in &self.wrapped_shares {
+            let factor_key = factor_keys.get(&wrapped.factor_id).ok_or_else(|| {
+                AuthError::InvalidFactor(format!("missing key for factor '{}'", wrapped.factor_id))
+            })?;
+            let share = key_wrapping::unwrap(
+                factor_key,
+                &wrapped.wrapped_share,
+                &crypto::aad_profile_share(vault_id, &self.id, &wrapped.factor_id),
+            )
+            .map_err(|_| AuthError::InvalidCredentials)?;
+            shares.push(share);
         }
 
         let profile_kek = secret_sharing::combine(&shares)?;
@@ -285,83 +166,61 @@ impl Profile {
         .map_err(|_| AuthError::InvalidCredentials)
     }
 
-    /// Replace the password of a profile that has exactly one functional
-    /// factor, without touching the vault entries. Dummy factors are preserved.
-    pub fn change_password(
+    /// Rewrap one factor's share with a new factor key. Profiles that do not
+    /// reference `factor_id` are returned unchanged.
+    pub fn rewrap_factor_share(
         &self,
         vault_id: &[u8],
-        old_password: &str,
-        new_password: &str,
+        factor_id: &str,
+        old_key: &Key,
+        new_key: &Key,
     ) -> Result<Self, AuthError> {
-        let functional: Vec<(usize, &Factor)> = self
-            .factors
+        let Some(position) = self
+            .wrapped_shares
             .iter()
-            .enumerate()
-            .filter(|(_, factor)| factor.kind.is_functional())
-            .collect();
-        if functional.len() != 1 {
-            return Err(AuthError::Unsupported(
-                "password change for multi-factor profiles".into(),
-            ));
-        }
-        let (index, factor) = functional[0];
-        if factor.kind != FactorKind::Password {
-            return Err(AuthError::Unsupported(format!(
-                "password change for '{}' factors",
-                factor.kind
-            )));
-        }
-        let protection = factor
-            .protection
-            .as_ref()
-            .ok_or(AuthError::InvalidCredentials)?;
-        let old_key = kdf::derive_key(old_password, &protection.salt, &protection.kdf)?;
-        let share = key_wrapping::unwrap(
-            &old_key,
-            &protection.wrapped_share,
-            &crypto::aad_profile_share(vault_id, &self.id, index),
-        )
-        .map_err(|_| AuthError::InvalidCredentials)?;
-        // Confirm the recovered share actually unwraps the IMK.
-        key_wrapping::unwrap(
-            &share,
-            &self.wrapped_imk,
-            &crypto::aad_profile_imk(vault_id, &self.id),
-        )
-        .map_err(|_| AuthError::InvalidCredentials)?;
-
-        let salt = crypto::random_bytes::<SALT_LEN>().to_vec();
-        let new_key = kdf::derive_key(new_password, &salt, &protection.kdf)?;
-        let wrapped_share = key_wrapping::wrap(
-            &new_key,
-            &share,
-            &crypto::aad_profile_share(vault_id, &self.id, index),
-        )?;
-
+            .position(|share| share.factor_id == factor_id)
+        else {
+            return Ok(self.clone());
+        };
+        let aad = crypto::aad_profile_share(vault_id, &self.id, factor_id);
+        let share =
+            key_wrapping::unwrap(old_key, &self.wrapped_shares[position].wrapped_share, &aad)
+                .map_err(|_| AuthError::InvalidCredentials)?;
+        let wrapped_share = key_wrapping::wrap(new_key, &share, &aad)?;
         let mut updated = self.clone();
-        updated.factors[index].protection = Some(FactorProtection {
-            salt,
-            kdf: protection.kdf.clone(),
-            wrapped_share,
-        });
+        updated.wrapped_shares[position].wrapped_share = wrapped_share;
         Ok(updated)
     }
 
-    pub fn summary(&self) -> ProfileSummary {
+    pub fn summary(
+        &self,
+        factors: &[Factor],
+        cached_ids: &HashSet<String>,
+        profile_counts: &HashMap<String, usize>,
+    ) -> ProfileSummary {
+        let by_id = factors
+            .iter()
+            .map(|factor| (factor.id.as_str(), factor))
+            .collect::<HashMap<_, _>>();
+        let factors = self
+            .factor_ids
+            .iter()
+            .filter_map(|id| {
+                by_id.get(id.as_str()).map(|factor| {
+                    factor.summary(
+                        cached_ids.contains(&factor.id),
+                        profile_counts.get(&factor.id).copied().unwrap_or(0),
+                    )
+                })
+            })
+            .collect();
         ProfileSummary {
             id: self.id.clone(),
             identifier: self.identifier.clone(),
             name: self.name.clone(),
             description: self.description.clone(),
             enabled: self.enabled,
-            factors: self
-                .factors
-                .iter()
-                .map(|factor| FactorSummary {
-                    kind: factor.kind,
-                    functional: factor.kind.is_functional(),
-                })
-                .collect(),
+            factors,
         }
     }
 }

@@ -6,7 +6,7 @@ use zeroize::Zeroizing;
 use crate::auth::{
     self, manager, master,
     master::MasterWrapper,
-    profile::{FactorProtection, Profile, ProfileSummary},
+    profile::{Factor, FactorKind, FactorProtection, Profile, ProfileInput, ProfileSummary},
 };
 use crate::crypto::{self, encryption, kdf, key_wrapping, key_wrapping::WrappedKey, Key};
 use crate::vault::entry::{
@@ -34,6 +34,10 @@ pub enum VaultError {
     ProfileIdentifierExists,
     #[error("invalid profile identifier")]
     InvalidProfileIdentifier,
+    #[error("profile requires at least one password factor")]
+    NoFunctionalFactor,
+    #[error("authentication factor count mismatch")]
+    FactorCount,
     #[error("profile not found")]
     ProfileNotFound,
     #[error("cannot remove the final recovery mechanism")]
@@ -92,6 +96,28 @@ impl LegacyEntry {
     }
 }
 
+/// Password protection layout used before profiles stored typed factors.
+#[derive(serde::Deserialize)]
+struct LegacyFactorProtection {
+    provider: FactorKind,
+    salt: Vec<u8>,
+    kdf: kdf::KdfParams,
+    wrapped_share: WrappedKey,
+}
+
+impl LegacyFactorProtection {
+    fn migrate(self) -> Factor {
+        Factor {
+            kind: self.provider,
+            protection: Some(FactorProtection {
+                salt: self.salt,
+                kdf: self.kdf,
+                wrapped_share: self.wrapped_share,
+            }),
+        }
+    }
+}
+
 /// Profile layout written before container format version 3 (before
 /// user-supplied profile identifiers existed). Used only to migrate legacy
 /// vaults.
@@ -101,7 +127,7 @@ struct LegacyProfile {
     name: String,
     description: String,
     enabled: bool,
-    factors: Vec<FactorProtection>,
+    factors: Vec<LegacyFactorProtection>,
     wrapped_imk: WrappedKey,
     format_version: u16,
 }
@@ -120,7 +146,47 @@ impl LegacyProfile {
             name: self.name,
             description: self.description,
             enabled: self.enabled,
-            factors: self.factors,
+            factors: self
+                .factors
+                .into_iter()
+                .map(LegacyFactorProtection::migrate)
+                .collect(),
+            wrapped_imk: self.wrapped_imk,
+            format_version: VAULT_FORMAT_VERSION,
+        })
+    }
+}
+
+/// Profile layout written by container format version 3: identifiers are
+/// present, but factors are still untyped password protections.
+#[derive(serde::Deserialize)]
+struct ProfileV3 {
+    id: String,
+    identifier: String,
+    name: String,
+    description: String,
+    enabled: bool,
+    factors: Vec<LegacyFactorProtection>,
+    wrapped_imk: WrappedKey,
+    format_version: u16,
+}
+
+impl ProfileV3 {
+    fn migrate(self) -> Result<Profile, VaultError> {
+        if self.format_version != crate::PROFILE_IDENTIFIER_FORMAT_VERSION {
+            return Err(VaultError::UnsupportedVersion);
+        }
+        Ok(Profile {
+            id: self.id,
+            identifier: self.identifier,
+            name: self.name,
+            description: self.description,
+            enabled: self.enabled,
+            factors: self
+                .factors
+                .into_iter()
+                .map(LegacyFactorProtection::migrate)
+                .collect(),
             wrapped_imk: self.wrapped_imk,
             format_version: VAULT_FORMAT_VERSION,
         })
@@ -142,6 +208,39 @@ struct LegacyVaultFile {
 
 impl LegacyVaultFile {
     fn migrate(self) -> Result<VaultFile, VaultError> {
+        let mut profiles = Vec::with_capacity(self.profiles.len());
+        for profile in self.profiles {
+            profiles.push(profile.migrate()?);
+        }
+        Ok(VaultFile {
+            magic: self.magic,
+            format_version: self.format_version,
+            vault_id: self.vault_id,
+            master: self.master,
+            wrapped_vek: self.wrapped_vek,
+            profiles,
+            entries: self.entries,
+        })
+    }
+}
+
+/// Container layout used before profiles stored typed factor entities.
+#[derive(serde::Deserialize)]
+struct VaultFileV3 {
+    magic: [u8; 8],
+    format_version: u16,
+    vault_id: [u8; 16],
+    master: MasterWrapper,
+    wrapped_vek: WrappedKey,
+    profiles: Vec<ProfileV3>,
+    entries: Vec<EncryptedEntry>,
+}
+
+impl VaultFileV3 {
+    fn migrate(self) -> Result<VaultFile, VaultError> {
+        if self.format_version != crate::PROFILE_IDENTIFIER_FORMAT_VERSION {
+            return Err(VaultError::UnsupportedVersion);
+        }
         let mut profiles = Vec::with_capacity(self.profiles.len());
         for profile in self.profiles {
             profiles.push(profile.migrate()?);
@@ -304,8 +403,11 @@ impl Vault {
         if !supported_version(header.format_version) {
             return Err(VaultError::UnsupportedVersion);
         }
-        if header.format_version >= crate::PROFILE_IDENTIFIER_FORMAT_VERSION {
+        if header.format_version >= crate::FACTOR_ENTITY_FORMAT_VERSION {
             Self::decode(bytes)
+        } else if header.format_version >= crate::PROFILE_IDENTIFIER_FORMAT_VERSION {
+            let legacy: VaultFileV3 = Self::decode(bytes)?;
+            legacy.migrate()
         } else {
             let legacy: LegacyVaultFile = Self::decode(bytes)?;
             legacy.migrate()
@@ -319,12 +421,29 @@ impl Vault {
         if !supported_version(file.format_version) {
             return Err(VaultError::UnsupportedVersion);
         }
-        let unsupported = file
-            .profiles
-            .iter()
-            .any(|p| !supported_version(p.format_version));
-        if unsupported {
-            return Err(VaultError::UnsupportedVersion);
+        let mut identifiers = HashSet::with_capacity(file.profiles.len());
+        for profile in &file.profiles {
+            if profile.format_version != VAULT_FORMAT_VERSION {
+                return Err(VaultError::UnsupportedVersion);
+            }
+            if !identifiers.insert(profile.identifier.as_str()) {
+                return Err(VaultError::Corrupt);
+            }
+            if profile.factors.is_empty() {
+                return Err(VaultError::Corrupt);
+            }
+            let mut functional = 0;
+            for factor in &profile.factors {
+                if factor.kind.is_functional() != factor.protection.is_some() {
+                    return Err(VaultError::Corrupt);
+                }
+                if factor.kind.is_functional() {
+                    functional += 1;
+                }
+            }
+            if functional == 0 {
+                return Err(VaultError::Corrupt);
+            }
         }
         Ok(())
     }
@@ -624,7 +743,32 @@ impl Vault {
         description: String,
         passwords: &[String],
     ) -> Result<String, VaultError> {
+        let kinds = vec![FactorKind::Password; passwords.len()];
+        self.create_profile_with_factors(identifier, name, description, &kinds, passwords)
+    }
+
+    /// Create a profile with an ordered list of typed factors. Only password
+    /// factors are functional; dummy factors are persisted without protection
+    /// material and never authenticate.
+    pub fn create_profile_with_factors(
+        &mut self,
+        identifier: String,
+        name: String,
+        description: String,
+        kinds: &[FactorKind],
+        passwords: &[String],
+    ) -> Result<String, VaultError> {
         self.unlocked()?;
+        if kinds.is_empty() {
+            return Err(VaultError::FactorCount);
+        }
+        let password_count = kinds.iter().filter(|kind| kind.is_functional()).count();
+        if password_count == 0 {
+            return Err(VaultError::NoFunctionalFactor);
+        }
+        if passwords.len() != password_count {
+            return Err(VaultError::FactorCount);
+        }
         let identifier =
             normalize_identifier(&identifier).ok_or(VaultError::InvalidProfileIdentifier)?;
         if self.profile_identifier_conflict(&identifier) {
@@ -633,13 +777,16 @@ impl Vault {
         let id = new_id();
         let profile = {
             let unlocked = self.unlocked()?;
-            Profile::create_password_factors(
-                id.clone(),
-                identifier,
-                name,
-                description,
+            Profile::create_with_factors(
+                ProfileInput {
+                    id: id.clone(),
+                    identifier,
+                    name,
+                    description,
+                },
                 &self.file.vault_id,
                 &unlocked.imk,
+                kinds,
                 passwords,
             )?
         };

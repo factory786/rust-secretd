@@ -4,13 +4,13 @@ use crate::crypto::{
 };
 
 use super::AuthProvider;
-use crate::auth::profile::ProviderKind;
+use crate::auth::profile::FactorKind;
 
 pub struct PasswordProvider;
 
 impl AuthProvider for PasswordProvider {
-    fn kind(&self) -> ProviderKind {
-        ProviderKind::Password
+    fn kind(&self) -> FactorKind {
+        FactorKind::Password
     }
 }
 

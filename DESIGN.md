@@ -324,12 +324,12 @@ The overall authentication model is:
 
 Multiple profiles use OR logic.
 
-Multiple factors within one profile use AND logic by default.
+Multiple functional factors within one profile use AND logic by default.
 
 The profile configuration may eventually support configurable threshold policies such as 2-of-3, but the initial implementation shall support:
 
 - Single-factor profiles.
-- All-factors-required profiles.
+- All-functional-factors-required profiles.
 
 ## 4.3 Independent Profile Key Wrapping
 
@@ -349,9 +349,10 @@ Adding, modifying, disabling or removing one profile must not affect other profi
 
 ## 4.4 Multi-Factor Profile Construction
 
-A profile containing multiple factors must require all configured factors.
+A profile containing multiple functional factors must require all functional
+factors. Dummy factors contribute no share and are not required at unlock.
 
-For example:
+For example, once fingerprint support is functional:
 
 ```text
 Profile 2:
@@ -380,6 +381,10 @@ Profile 2:
         v
     Unwrap IMK
 ```
+
+Until a factor type is functional, it is persisted as a dummy descriptor, does
+not participate in secret sharing, and is skipped during unlock. A profile with
+only dummy factors is invalid.
 
 The implementation should use an established secret-sharing mechanism for combining factor-protected key shares.
 
@@ -470,10 +475,17 @@ AuthenticationProfile
     +-- Name
     +-- Description
     +-- Enabled
-    +-- Authentication Policy
-    +-- Authentication Factors
-    +-- KDF Parameters
-    +-- Salt
+    +-- Factors
+    |    |
+    |    +-- Factor 1
+    |    |    +-- Kind (password | bluetooth | fido | fingerprint)
+    |    |    +-- Functional
+    |    |    +-- Salt (functional only)
+    |    |    +-- KDF Parameters (functional only)
+    |    |    +-- Wrapped Share (functional only)
+    |    |
+    |    +-- Factor N
+    |
     +-- Wrapped Profile KEK
     +-- Wrapped IMK
     +-- Nonces
@@ -489,6 +501,26 @@ the identifier does not change the internal id or any wrapped key material.
 Actual stored fields shall depend on the authentication provider.
 
 No plaintext passwords or raw biometric data shall be stored.
+
+### Factor Entity
+
+Each profile contains an ordered list of `Factor` records. A factor has a
+`kind` and, only when functional, a `FactorProtection`.
+
+| Kind | Functional initially | Key material |
+|---|---|---|
+| `password` | yes | salt, KDF parameters, wrapped share |
+| `bluetooth` | no (dummy) | none |
+| `fido` | no (dummy) | none |
+| `fingerprint` | no (dummy) | none |
+
+Only password factors participate in secret sharing. `n` password factors split
+the profile KEK into `n` shares, and every share is required (AND). Dummy
+factors are persisted so the profile shape is explicit, but they are skipped
+during unlock and are never treated as authentication. A profile with no
+password factor is invalid and shall be rejected at creation and load time.
+Adding a dummy factor never changes the number of password shares or weakens
+the wrapped IMK.
 
 ## 5.2 Profile Lifecycle
 
@@ -508,7 +540,9 @@ Supported operations:
 - Revoke profile.
 
 Create shall validate that the user-supplied identifier is non-empty, free of
-control characters, and unique within the vault.
+control characters, and unique within the vault. Create shall also require at
+least one functional (password) factor and enough password credentials for
+every password factor.
 
 ## 5.3 Profile Independence
 
@@ -596,14 +630,15 @@ HashMap<String, SecretValue>
 The exact serialization format must support versioning and validation.
 
 Adding the user-supplied identifier changed the serialized entry layout. The
-container format version was bumped to 2 for entry identifiers and to 3 for
-profile identifiers. Vaults written with earlier format versions are still
-readable: legacy entries are decoded with their original layout and migrated in
-memory, using the system-generated entry id as the initial identifier, and
-legacy profiles likewise use their system-generated profile id as the initial
-identifier. The migrated container is rewritten as the current version on the
-next save. Entry records are readable across the version boundary; profile
-records from versions 1 and 2 are migrated at load time.
+container format version was bumped to 2 for entry identifiers, to 3 for
+profile identifiers, and to 4 for typed factor entities. Vaults written with
+earlier format versions are still readable: legacy entries are decoded with
+their original layout and migrated in memory, using the system-generated entry
+id as the initial identifier, and legacy profiles likewise use their
+system-generated profile id as the initial identifier. Version 1 and 2 profile
+factors are migrated to password factors; version 3 profile factors are
+migrated to typed `Factor` records. The migrated container is rewritten as the
+current version on the next save.
 
 ## 6.2 Entry Operations
 

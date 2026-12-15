@@ -638,9 +638,34 @@ directly. It presents:
   collecting factor credentials, editing the unlock window, enabling,
   disabling, and deleting profiles.
 
+`secretd unlock --gui` launches the same unlock view in a standalone window.
+The standalone window hides the management tabs, preselects a profile supplied
+by `--profile` or `--profile-identifier`, prefills file-factor paths supplied
+by `--factor`, and closes after the daemon reports the vault unlocked. Closing
+the window without unlocking reports cancellation to the CLI.
+
 The GUI must never log or persist plaintext factor secrets.
 
-Both the general GUI and the graphical password prompt are presented as
+### Unlock GUI selection
+
+`unlock` selects the standalone GUI or terminal prompting using a user
+configuration value:
+
+- `always` (default): use the GUI when a graphical session is available, even
+  when standard input is a terminal.
+- `auto`: use the GUI only with `--gui` or when standard input is not a
+  terminal.
+- `never`: never use the GUI automatically; `--gui` still forces it.
+
+The value is read from `$SECRETD_CONFIG`, otherwise
+`$XDG_CONFIG_HOME/secretd/config`, otherwise
+`$HOME/.config/secretd/config`. The file uses simple `key = value` lines;
+`unlock_gui` is the only key. The `SECRETD_UNLOCK_GUI` environment variable
+overrides the file. If the GUI is selected but no graphical session is
+available, `unlock` falls back to terminal prompting when standard input is a
+terminal; otherwise it fails explicitly.
+
+Both the general GUI and the standalone unlock view are presented as
 borderless, translucent, centered overlay windows. On X11 the viewport uses
 override-redirect and dialog window type so tiling window managers such as
 StumpWM cannot re-tile or reposition the window; a best-effort X11 helper
@@ -1208,14 +1233,16 @@ Interactive password input shall be supported.
 
 Passwords must not be supplied through command-line arguments because they may be exposed through process listings and shell history.
 
-For `unlock`, the CLI shall also support a graphical password dialog:
+For `unlock`, the CLI shall also support the standalone graphical unlock view:
 
-- `--gui` forces graphical prompting.
-- Without `--gui`, terminal prompting is used when standard input is a terminal.
-- When standard input is not a terminal, the CLI tries the graphical dialog if a graphical session is available.
-- The dialog is implemented in-process with the compiled GUI backend; no external helper program is executed.
-- The dialog masks password input and hands the secret directly to the CLI process in zeroizing memory.
-- If no graphical session or GUI backend is available, the CLI fails explicitly instead of reading a secret from a non-terminal.
+- `--gui` forces the graphical view.
+- With `unlock_gui = "always"` (default), a graphical session selects the GUI even when standard input is a terminal.
+- With `unlock_gui = "auto"`, terminal prompting is used when standard input is a terminal and no `--gui` is supplied.
+- With `unlock_gui = "never"`, only `--gui` selects the graphical view.
+- When automatic GUI use is selected but no graphical session is available, terminal prompting is used if standard input is a terminal.
+- The graphical view is implemented in-process with the compiled GUI backend; no external helper program is executed.
+- The view masks password input and keeps secrets in zeroizing memory until the IPC request is built.
+- If GUI prompting is requested and no graphical session or GUI backend is available, the CLI fails explicitly instead of reading a secret from a non-terminal.
 
 ---
 
@@ -1653,7 +1680,7 @@ The initial implementation selects: `tokio`, `clap`, `serde`, `bincode` 1.3,
 `thiserror` 2, `rand` 0.8, `rpassword` 7, `libc` 0.2, and `eframe`/`egui` 0.38.
 Later phases may add a reviewed secret-sharing crate and a file-locking crate.
 
-`eframe`/`egui` provides the in-process graphical password dialog for `unlock`.
+`eframe`/`egui` provides the in-process standalone unlock view for `unlock`.
 It is compiled into the binary; no external dialog helper process is executed.
 
 Potential initial dependencies:
@@ -1671,7 +1698,7 @@ Potential initial dependencies:
 | Zeroization | Zeroize |
 | Secret wrappers | Secrecy |
 | Password input | Rpassword or equivalent |
-| GUI password prompt | eframe / egui |
+| GUI unlock view | eframe / egui |
 | Unix socket | Tokio UnixStream / UnixListener |
 | Error handling | Thiserror |
 

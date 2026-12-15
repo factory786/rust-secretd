@@ -217,6 +217,16 @@ The daemon, not the client, shall enforce this policy.
   recovery-path safeguards.
 - Uses the same daemon IPC protocol and validation rules as the CLI.
 
+`secretd unlock --gui` shall open the same unlock view in a standalone
+single-window client. The standalone client shall:
+
+- Show MASTERKEY and every enabled profile, with the same policy and disabled
+  styling as the management GUI.
+- Preselect the profile supplied by `--profile` or `--profile-identifier`.
+- Prefill file-factor paths supplied by `--factor`.
+- Close and report success after the daemon confirms the vault is unlocked.
+- Report cancellation or window closure as a failed unlock.
+
 Biometric authentication shall use an appropriate OS or hardware-backed authentication mechanism. Raw biometric data shall never be used directly as an encryption key.
 
 Bluetooth authentication shall require cryptographic device authentication and challenge-response rather than proximity detection alone.
@@ -359,12 +369,30 @@ Use a versioned, validated IPC protocol with appropriate client authentication a
 The CLI shall support interactive password entry for `unlock`.
 
 - Passwords shall not be supplied through command-line arguments.
-- By default, the CLI shall read passwords from the controlling terminal without echo.
-- `secretd unlock --gui` shall request a graphical password dialog.
-- When standard input is not a terminal, the CLI shall try a graphical dialog before refusing to read a secret.
-- The graphical dialog shall be implemented in-process and shall not invoke external helper programs.
-- The dialog shall mask password input and shall return the secret directly to the CLI process without writing it to disk, logs, or command-line arguments.
-- If GUI prompting is requested or required and no graphical session or GUI backend is available, the CLI shall fail explicitly.
+- `secretd unlock --gui` shall request the standalone graphical unlock view.
+- By default, when a graphical desktop session is available, `unlock` shall
+  use the graphical unlock view even when standard input is a terminal.
+- Users shall be able to configure automatic graphical unlock with one of:
+  - `always` — use the graphical unlock view whenever a graphical session is
+    available (default).
+  - `auto` — use the graphical unlock view only with `--gui` or when standard
+    input is not a terminal.
+  - `never` — never use the graphical unlock view automatically; `--gui` still
+    forces it.
+- The setting shall be read from `$SECRETD_CONFIG`, otherwise
+  `$XDG_CONFIG_HOME/secretd/config`, otherwise
+  `$HOME/.config/secretd/config`. The `SECRETD_UNLOCK_GUI` environment variable
+  shall override the file.
+- When automatic GUI use is selected but no graphical session or GUI backend is
+  available, the CLI shall fall back to terminal prompting when standard input
+  is a terminal.
+- If GUI prompting is requested or required and no graphical session or GUI
+  backend is available, the CLI shall fail explicitly rather than read a secret
+  from a non-terminal.
+- The graphical client shall be implemented in-process and shall not invoke
+  external helper programs.
+- The graphical client shall mask password input and shall not write secrets to
+  disk, logs, or command-line arguments.
 
 ## 10. Security and Reliability
 

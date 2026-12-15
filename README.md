@@ -37,6 +37,7 @@ The central design idea is:
   always available when no usable profile remains.
 - **Graphical unlock and management** — `secretd gui` shows all unlock options,
   fades disabled profiles, and manages factors and profiles.
+  `secretd unlock --gui` opens the same unlock view in a standalone window.
 - **Session lifecycle** — explicit lock/unlock, inactivity auto-lock, session
   TTL, and authentication retry limiting.
 - **Secure IPC** — versioned, length-prefixed protocol over a
@@ -89,7 +90,7 @@ the canonical record of achieved and future goals.
 - Rust 1.95 or newer (2021 edition).
 - Linux / Unix. The daemon uses Unix domain sockets and, on Linux, applies
   best-effort process hardening.
-- For the graphical password dialog, a graphical session and the GUI build
+- For the graphical unlock view, a graphical session and the GUI build
   dependencies. On Debian/Ubuntu:
 
   ```sh
@@ -129,7 +130,7 @@ In another terminal, unlock and use the vault:
 
 ```sh
 secretd unlock
-secretd unlock --gui                              # graphical password dialog
+secretd unlock --gui                              # standalone graphical unlock view
 secretd gui                                       # general unlock/management GUI
 secretd entry add --identifier work-mail --title mail --username alice
 secretd entry get --identifier work-mail          # prints only the secret to stdout
@@ -200,11 +201,17 @@ never treated as authentication, and a profile must contain at least one
 functional password or file factor.
 
 Passwords are read from a terminal without echo and are never accepted as
-command-line arguments. `secretd unlock --gui` uses an in-process graphical
-password dialog instead. When standard input is not a terminal, `unlock` tries
-the dialog automatically if a graphical session is available. The dialog masks
-input and passes the secret directly to the CLI process; no external helper
-program is run. The dialog and the general `secretd gui` window are borderless,
+command-line arguments. `secretd unlock --gui` opens the in-process standalone
+unlock view; it shows MASTERKEY and every enabled profile, preselects a profile
+given with `--profile` or `--profile-identifier`, and prefills file paths given
+with `--factor`. It masks input, sends the unlock request over the normal IPC
+protocol, and closes after the daemon reports success. No external helper
+program is run.
+
+By default, `secretd unlock` uses the graphical view whenever a graphical
+desktop session is available, even when standard input is a terminal. This is
+configurable with `unlock_gui` (see [Configuration](#configuration)). The
+standalone unlock view and the general `secretd gui` window are borderless,
 translucent overlays centered on the primary monitor. On X11 they are created
 as override-redirect dialog windows so tiling window managers such as StumpWM
 cannot re-tile or reposition them. `entry get` writes only the requested value
@@ -218,6 +225,30 @@ to stdout; status and diagnostics go to stderr.
 | Vault | `$XDG_DATA_HOME/secretd/vault.bin` | `$HOME/.local/share/secretd/vault.bin` |
 
 All commands accept `--socket` to override the socket path.
+
+## Configuration
+
+`unlock` chooses between the graphical unlock view and terminal prompting with
+the `unlock_gui` setting:
+
+| Value | Behavior |
+|---|---|
+| `always` | Use the graphical view when a graphical session is available, even if standard input is a terminal. **Default.** |
+| `auto` | Use the graphical view only with `--gui` or when standard input is not a terminal. |
+| `never` | Never use the graphical view automatically; `--gui` still forces it. |
+
+The configuration file is read from `$SECRETD_CONFIG`, otherwise
+`$XDG_CONFIG_HOME/secretd/config`, otherwise `~/.config/secretd/config`. It
+uses simple `key = value` lines:
+
+```text
+# ~/.config/secretd/config
+unlock_gui = "always"
+```
+
+`SECRETD_UNLOCK_GUI=always|auto|never` overrides the file. If the GUI is
+selected but no graphical session is available, `unlock` falls back to terminal
+prompting when standard input is a terminal; otherwise it fails explicitly.
 
 ## Security properties
 

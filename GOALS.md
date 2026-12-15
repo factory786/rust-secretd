@@ -495,9 +495,12 @@ share per functional factor; `change_factor_secret` rewraps affected shares
 without touching entries. IPC adds `FactorAdd|FactorEdit|FactorDelete|FactorList`
 and profile creation takes factor ids plus credentials; CLI adds
 `factor add|edit|delete|list`, `profile add --factor IDENTIFIER`, and
-`unlock --factor-file IDENTIFIER=PATH`. Vault format 5 and protocol version 5
-are introduced without backward compatibility.
+`unlock --factor-file IDENTIFIER=PATH`. CLI factor and profile mutations check
+daemon/vault state before prompting for secrets and bound IPC requests with a
+60-second timeout. Vault format 5 and protocol version 5 are introduced without
+backward compatibility.
 **Tests:** `tests/vault.rs::factors_are_unique_validated_and_persisted`,
+`functional_factors_require_non_empty_secret`,
 `password_factor_verifier_rejects_wrong_password`,
 `profile_requires_every_functional_factor`,
 `file_factor_uses_content_and_never_stores_it`,

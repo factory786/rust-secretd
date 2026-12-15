@@ -1,6 +1,7 @@
 use std::fs;
 
 use secretd::auth::factor::{FactorCredential, FactorInput, FactorKind, PasswordMode};
+use secretd::auth::AuthError;
 use secretd::vault::entry::{EntryFilter, EntryInput};
 use secretd::vault::store::{Vault, VaultError};
 use tempfile::tempdir;
@@ -279,6 +280,56 @@ fn factors_are_unique_validated_and_persisted() {
     assert_eq!(factors.len(), 2);
     assert!(factors.iter().any(|factor| factor.identifier == "laptop"));
     assert!(factors.iter().any(|factor| factor.identifier == "trimmed"));
+}
+
+#[test]
+fn functional_factors_require_non_empty_secret() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("vault.bin");
+    let mut vault = Vault::create(&path, "master").unwrap();
+
+    for (kind, password_mode) in [
+        (FactorKind::Password, Some(PasswordMode::Session)),
+        (FactorKind::File, None),
+    ] {
+        let input = FactorInput {
+            identifier: format!("{kind}-factor"),
+            name: format!("{kind}-factor"),
+            description: String::new(),
+            kind,
+            password_mode,
+        };
+        assert!(matches!(
+            vault.add_factor(input.clone(), None),
+            Err(VaultError::AuthError(AuthError::MissingFactorSecret))
+        ));
+        assert!(matches!(
+            vault.add_factor(input, Some(b"")),
+            Err(VaultError::AuthError(AuthError::MissingFactorSecret))
+        ));
+    }
+    assert!(vault.list_factors().is_empty());
+
+    let external = add_external_factor(&mut vault, "phone", FactorKind::Bluetooth);
+    let summary = vault
+        .list_factors()
+        .into_iter()
+        .find(|factor| factor.id == external)
+        .unwrap();
+    assert!(!summary.functional);
+    assert!(matches!(
+        vault.add_factor(
+            FactorInput {
+                identifier: "phone-with-secret".into(),
+                name: "phone-with-secret".into(),
+                description: String::new(),
+                kind: FactorKind::Bluetooth,
+                password_mode: None,
+            },
+            Some(b"secret"),
+        ),
+        Err(VaultError::AuthError(AuthError::InvalidFactor(_)))
+    ));
 }
 
 #[test]

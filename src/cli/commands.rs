@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 use zeroize::{Zeroize, Zeroizing};
@@ -435,13 +436,25 @@ async fn send(socket: &Path, command: Command) -> Result<ResponseData, String> {
         request_id: new_request_id(),
         command,
     };
-    let response = client::send_request(socket, &request)
-        .await
-        .map_err(|e| e.to_string())?;
+    let response = tokio::time::timeout(
+        Duration::from_secs(60),
+        client::send_request(socket, &request),
+    )
+    .await
+    .map_err(|_| "daemon did not respond within 60 seconds".to_string())?
+    .map_err(|e| e.to_string())?;
     if response.version != PROTOCOL_VERSION {
         return Err("protocol version mismatch".into());
     }
     response.result.map_err(|e| e.to_string())
+}
+
+async fn ensure_unlocked(socket: &Path) -> Result<(), String> {
+    match send(socket, Command::Status).await? {
+        ResponseData::Status(info) if info.unlocked => Ok(()),
+        ResponseData::Status(_) => Err("vault is locked; run `secretd unlock` first".into()),
+        _ => Err("unexpected response from daemon".into()),
+    }
 }
 
 fn prompt_secret(prompt: &str) -> Result<Zeroizing<String>, String> {
@@ -1047,6 +1060,7 @@ async fn cmd_factor(command: FactorCmd) -> Result<(), String> {
     match command {
         FactorCmd::Add(args) => {
             let socket = resolve_socket(args.socket);
+            ensure_unlocked(&socket).await?;
             let kind: FactorKind = args.kind.into();
             let mut secret = None;
             let password_mode = match kind {
@@ -1105,6 +1119,7 @@ async fn cmd_factor(command: FactorCmd) -> Result<(), String> {
         }
         FactorCmd::Edit(args) => {
             let socket = resolve_socket(args.socket);
+            ensure_unlocked(&socket).await?;
             let factor = resolve_factor(&socket, args.id, args.identifier).await?;
             let mut old_secret = None;
             let mut new_secret = None;
@@ -1171,6 +1186,7 @@ async fn cmd_factor(command: FactorCmd) -> Result<(), String> {
         }
         FactorCmd::Delete(args) => {
             let socket = resolve_socket(args.socket);
+            ensure_unlocked(&socket).await?;
             let factor = resolve_factor(&socket, args.id, args.identifier).await?;
             cmd_simple(
                 SocketArgs {
@@ -1197,6 +1213,7 @@ async fn cmd_profile(command: ProfileCmd) -> Result<(), String> {
     match command {
         ProfileCmd::Add(args) => {
             let socket = resolve_socket(args.socket);
+            ensure_unlocked(&socket).await?;
             if args.factor.is_empty() {
                 return Err("provide at least one --factor IDENTIFIER".into());
             }

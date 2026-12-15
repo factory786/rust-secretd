@@ -1,4 +1,5 @@
 use std::fs;
+use std::time::Duration;
 
 use secretd::auth::factor::{FactorCredential, FactorInput, FactorKind, PasswordMode};
 use secretd::auth::AuthError;
@@ -788,4 +789,77 @@ fn search_and_filter_entries_still_work() {
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].identifier, "work-mail");
     assert_eq!(vault.search_entries("personal").unwrap().len(), 1);
+}
+
+#[test]
+fn unlock_window_controls_master_availability() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("vault.bin");
+    let mut vault = Vault::create(&path, "master").unwrap();
+    let factor = add_password_factor(&mut vault, "laptop-pw", "pw", PasswordMode::Session);
+
+    assert!(vault.master_unlock_allowed(Some(Duration::ZERO)));
+    let profile = vault
+        .create_profile_with_window(
+            "laptop".into(),
+            "laptop".into(),
+            String::new(),
+            std::slice::from_ref(&factor),
+            &[cred(&factor, b"pw")],
+            60,
+        )
+        .unwrap();
+
+    assert_eq!(vault.effective_unlock_window_secs(), 60);
+    assert!(!vault.master_unlock_allowed(Some(Duration::from_secs(59))));
+    assert!(vault.master_unlock_allowed(Some(Duration::from_secs(60))));
+    assert!(vault.master_unlock_allowed(None));
+
+    vault.set_profile_enabled(&profile, false).unwrap();
+    assert_eq!(vault.effective_unlock_window_secs(), 0);
+    assert!(vault.master_unlock_allowed(Some(Duration::ZERO)));
+}
+
+#[test]
+fn profile_edit_updates_window_and_persists() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("vault.bin");
+    let mut vault = Vault::create(&path, "master").unwrap();
+    let factor = add_password_factor(&mut vault, "laptop-pw", "pw", PasswordMode::Session);
+    let profile = vault
+        .create_profile_with_window(
+            "laptop".into(),
+            "laptop".into(),
+            String::new(),
+            std::slice::from_ref(&factor),
+            &[cred(&factor, b"pw")],
+            30,
+        )
+        .unwrap();
+
+    vault
+        .update_profile(
+            &profile,
+            Some("laptop-renamed".into()),
+            Some("Laptop".into()),
+            Some("daily".into()),
+            Some(120),
+        )
+        .unwrap();
+    let saved = vault.list_profiles();
+    let saved = saved.iter().find(|p| p.id == profile).unwrap();
+    assert_eq!(saved.identifier, "laptop-renamed");
+    assert_eq!(saved.name, "Laptop");
+    assert_eq!(saved.description, "daily");
+    assert_eq!(saved.unlock_window_secs, 120);
+
+    drop(vault);
+    let reloaded = Vault::load(&path).unwrap();
+    let reloaded = reloaded
+        .list_profiles()
+        .into_iter()
+        .find(|p| p.id == profile)
+        .unwrap();
+    assert_eq!(reloaded.unlock_window_secs, 120);
+    assert_eq!(reloaded.identifier, "laptop-renamed");
 }

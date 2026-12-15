@@ -1,0 +1,1284 @@
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::PathBuf;
+
+use eframe::egui;
+use zeroize::Zeroize;
+
+use crate::auth::factor::{FactorCredential, FactorInput, FactorKind, FactorSummary, PasswordMode};
+use crate::auth::profile::ProfileSummary;
+use crate::crypto::random_bytes;
+use crate::ipc::client;
+use crate::ipc::protocol::{Command, Request, ResponseData, StatusInfo, UnlockMethod};
+use crate::PROTOCOL_VERSION;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Unlock,
+    Factors,
+    Profiles,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum UnlockChoice {
+    Master,
+    Profile(String),
+}
+
+#[derive(Clone)]
+enum DeleteTarget {
+    Factor(String),
+    Profile(String),
+}
+
+struct Notice {
+    text: String,
+    error: bool,
+}
+
+struct FactorForm {
+    editing_id: Option<String>,
+    identifier: String,
+    name: String,
+    description: String,
+    kind: FactorKind,
+    password_mode: PasswordMode,
+    password: String,
+    password_confirm: String,
+    file_path: String,
+    old_secret: String,
+    new_secret: String,
+    new_secret_confirm: String,
+}
+
+impl Default for FactorForm {
+    fn default() -> Self {
+        Self {
+            editing_id: None,
+            identifier: String::new(),
+            name: String::new(),
+            description: String::new(),
+            kind: FactorKind::Password,
+            password_mode: PasswordMode::Session,
+            password: String::new(),
+            password_confirm: String::new(),
+            file_path: String::new(),
+            old_secret: String::new(),
+            new_secret: String::new(),
+            new_secret_confirm: String::new(),
+        }
+    }
+}
+
+impl Drop for FactorForm {
+    fn drop(&mut self) {
+        self.clear_secrets();
+    }
+}
+
+impl FactorForm {
+    fn from_factor(factor: &FactorSummary) -> Self {
+        Self {
+            editing_id: Some(factor.id.clone()),
+            identifier: factor.identifier.clone(),
+            name: factor.name.clone(),
+            description: factor.description.clone(),
+            kind: factor.kind,
+            password_mode: factor.password_mode.unwrap_or(PasswordMode::Session),
+            password: String::new(),
+            password_confirm: String::new(),
+            file_path: String::new(),
+            old_secret: String::new(),
+            new_secret: String::new(),
+            new_secret_confirm: String::new(),
+        }
+    }
+
+    fn clear_secrets(&mut self) {
+        self.password.zeroize();
+        self.password_confirm.zeroize();
+        self.file_path.zeroize();
+        self.old_secret.zeroize();
+        self.new_secret.zeroize();
+        self.new_secret_confirm.zeroize();
+    }
+}
+
+struct ProfileForm {
+    editing_id: Option<String>,
+    identifier: String,
+    name: String,
+    description: String,
+    unlock_window_secs: String,
+    selected: BTreeMap<String, bool>,
+    credentials: BTreeMap<String, String>,
+}
+
+impl Default for ProfileForm {
+    fn default() -> Self {
+        Self {
+            editing_id: None,
+            identifier: String::new(),
+            name: String::new(),
+            description: String::new(),
+            unlock_window_secs: "0".into(),
+            selected: BTreeMap::new(),
+            credentials: BTreeMap::new(),
+        }
+    }
+}
+
+impl Drop for ProfileForm {
+    fn drop(&mut self) {
+        self.clear_credentials();
+    }
+}
+
+impl ProfileForm {
+    fn from_profile(profile: &ProfileSummary) -> Self {
+        Self {
+            editing_id: Some(profile.id.clone()),
+            identifier: profile.identifier.clone(),
+            name: profile.name.clone(),
+            description: profile.description.clone(),
+            unlock_window_secs: profile.unlock_window_secs.to_string(),
+            selected: BTreeMap::new(),
+            credentials: BTreeMap::new(),
+        }
+    }
+
+    fn clear_credentials(&mut self) {
+        for secret in self.credentials.values_mut() {
+            secret.zeroize();
+        }
+        self.credentials.clear();
+    }
+}
+
+struct GuiApp {
+    socket: PathBuf,
+    status: Option<StatusInfo>,
+    factors: Vec<FactorSummary>,
+    profiles: Vec<ProfileSummary>,
+    tab: Tab,
+    notice: Option<Notice>,
+    factor_form: FactorForm,
+    profile_form: ProfileForm,
+    unlock_choice: Option<UnlockChoice>,
+    master_password: String,
+    unlock_credentials: BTreeMap<String, String>,
+    pending_delete: Option<DeleteTarget>,
+}
+
+impl Drop for GuiApp {
+    fn drop(&mut self) {
+        self.master_password.zeroize();
+        for secret in self.unlock_credentials.values_mut() {
+            secret.zeroize();
+        }
+    }
+}
+
+impl GuiApp {
+    fn new(socket: PathBuf) -> Self {
+        let mut app = Self {
+            socket,
+            status: None,
+            factors: Vec::new(),
+            profiles: Vec::new(),
+            tab: Tab::Unlock,
+            notice: None,
+            factor_form: FactorForm::default(),
+            profile_form: ProfileForm::default(),
+            unlock_choice: None,
+            master_password: String::new(),
+            unlock_credentials: BTreeMap::new(),
+            pending_delete: None,
+        };
+        app.refresh();
+        app
+    }
+
+    fn send(&self, command: Command) -> Result<ResponseData, String> {
+        let request = Request {
+            version: PROTOCOL_VERSION,
+            request_id: new_request_id(),
+            command,
+        };
+        let response = client::send_request_blocking(&self.socket, &request)
+            .map_err(|error| error.to_string())?;
+        if response.version != PROTOCOL_VERSION {
+            return Err("daemon protocol version mismatch".into());
+        }
+        response.result.map_err(|error| error.to_string())
+    }
+
+    fn refresh(&mut self) {
+        match self.send(Command::Status) {
+            Ok(ResponseData::Status(status)) => self.status = Some(status),
+            Ok(_) => self.set_error("unexpected status response"),
+            Err(error) => {
+                self.status = None;
+                self.set_error(format!("daemon unavailable: {error}"));
+                return;
+            }
+        }
+        match self.send(Command::FactorList) {
+            Ok(ResponseData::Factors(factors)) => self.factors = factors,
+            Ok(_) => self.set_error("unexpected factor list response"),
+            Err(error) => self.set_error(format!("failed to load factors: {error}")),
+        }
+        match self.send(Command::ProfileList) {
+            Ok(ResponseData::Profiles(profiles)) => self.profiles = profiles,
+            Ok(_) => self.set_error("unexpected profile list response"),
+            Err(error) => self.set_error(format!("failed to load profiles: {error}")),
+        }
+        self.sync_forms();
+    }
+
+    fn sync_forms(&mut self) {
+        let factor_ids = self
+            .factors
+            .iter()
+            .map(|factor| factor.id.clone())
+            .collect::<HashSet<_>>();
+        self.profile_form
+            .selected
+            .retain(|id, _| factor_ids.contains(id));
+        self.profile_form
+            .credentials
+            .retain(|id, _| factor_ids.contains(id));
+        if let Some(UnlockChoice::Profile(id)) = &self.unlock_choice {
+            if !self
+                .profiles
+                .iter()
+                .any(|profile| profile.id == *id && profile.enabled)
+            {
+                self.unlock_choice = None;
+                self.unlock_credentials.clear();
+            }
+        }
+        if let Some(DeleteTarget::Factor(id)) = &self.pending_delete {
+            if !factor_ids.contains(id) {
+                self.pending_delete = None;
+            }
+        }
+        if let Some(DeleteTarget::Profile(id)) = &self.pending_delete {
+            if !self.profiles.iter().any(|profile| profile.id == *id) {
+                self.pending_delete = None;
+            }
+        }
+    }
+
+    fn set_error(&mut self, text: impl Into<String>) {
+        self.notice = Some(Notice {
+            text: text.into(),
+            error: true,
+        });
+    }
+
+    fn set_ok(&mut self, text: impl Into<String>) {
+        self.notice = Some(Notice {
+            text: text.into(),
+            error: false,
+        });
+    }
+
+    fn factor_by_id(&self, id: &str) -> Option<&FactorSummary> {
+        self.factors.iter().find(|factor| factor.id == id)
+    }
+
+    fn profile_by_id(&self, id: &str) -> Option<&ProfileSummary> {
+        self.profiles.iter().find(|profile| profile.id == id)
+    }
+
+    fn create_factor(&mut self) {
+        let form = &self.factor_form;
+        let secret = match form.kind {
+            FactorKind::Password => {
+                if form.password.is_empty() {
+                    self.set_error("password must not be empty");
+                    return;
+                }
+                if form.password != form.password_confirm {
+                    self.set_error("password confirmation does not match");
+                    return;
+                }
+                Some(form.password.as_bytes().to_vec())
+            }
+            FactorKind::File => {
+                if form.file_path.is_empty() {
+                    self.set_error("file path must not be empty");
+                    return;
+                }
+                match fs::read(&form.file_path) {
+                    Ok(bytes) => Some(bytes),
+                    Err(error) => {
+                        self.set_error(format!("failed to read factor file: {error}"));
+                        return;
+                    }
+                }
+            }
+            FactorKind::Bluetooth | FactorKind::Fingerprint => None,
+        };
+        let command = Command::FactorAdd {
+            input: FactorInput {
+                identifier: form.identifier.clone(),
+                name: form.name.clone(),
+                description: form.description.clone(),
+                kind: form.kind,
+                password_mode: (form.kind == FactorKind::Password).then_some(form.password_mode),
+            },
+            secret,
+        };
+        match self.send(command) {
+            Ok(ResponseData::FactorId(_)) => {
+                self.factor_form.clear_secrets();
+                self.factor_form = FactorForm::default();
+                self.set_ok("factor created");
+                self.refresh();
+            }
+            Ok(_) => self.set_error("unexpected factor response"),
+            Err(error) => self.set_error(error),
+        }
+    }
+
+    fn update_factor_metadata(&mut self) {
+        let Some(id) = self.factor_form.editing_id.clone() else {
+            return;
+        };
+        let kind = self.factor_form.kind;
+        let command = Command::FactorEdit {
+            id,
+            identifier: Some(self.factor_form.identifier.clone()),
+            name: Some(self.factor_form.name.clone()),
+            description: Some(self.factor_form.description.clone()),
+            password_mode: (kind == FactorKind::Password).then_some(self.factor_form.password_mode),
+            old_secret: None,
+            new_secret: None,
+        };
+        match self.send(command) {
+            Ok(ResponseData::Ok) => {
+                self.set_ok("factor updated");
+                self.refresh();
+            }
+            Ok(_) => self.set_error("unexpected factor response"),
+            Err(error) => self.set_error(error),
+        }
+    }
+
+    fn change_factor_secret(&mut self) {
+        let Some(id) = self.factor_form.editing_id.clone() else {
+            return;
+        };
+        let Some(factor) = self.factor_by_id(&id).cloned() else {
+            self.set_error("factor no longer exists");
+            return;
+        };
+        let (old_secret, new_secret) = match factor.kind {
+            FactorKind::Password => {
+                if self.factor_form.old_secret.is_empty() || self.factor_form.new_secret.is_empty()
+                {
+                    self.set_error("old and new passwords are required");
+                    return;
+                }
+                if self.factor_form.new_secret != self.factor_form.new_secret_confirm {
+                    self.set_error("new password confirmation does not match");
+                    return;
+                }
+                (
+                    self.factor_form.old_secret.as_bytes().to_vec(),
+                    self.factor_form.new_secret.as_bytes().to_vec(),
+                )
+            }
+            FactorKind::File => {
+                let old = fs::read(&self.factor_form.old_secret);
+                let new = fs::read(&self.factor_form.new_secret);
+                match (old, new) {
+                    (Ok(old), Ok(new)) => (old, new),
+                    _ => {
+                        self.set_error("old and new factor files are required");
+                        return;
+                    }
+                }
+            }
+            FactorKind::Bluetooth | FactorKind::Fingerprint => {
+                self.set_error("this factor has no secret");
+                return;
+            }
+        };
+        let command = Command::FactorEdit {
+            id,
+            identifier: None,
+            name: None,
+            description: None,
+            password_mode: None,
+            old_secret: Some(old_secret),
+            new_secret: Some(new_secret),
+        };
+        match self.send(command) {
+            Ok(ResponseData::Ok) => {
+                self.factor_form.clear_secrets();
+                self.set_ok("factor secret changed");
+                self.refresh();
+            }
+            Ok(_) => self.set_error("unexpected factor response"),
+            Err(error) => self.set_error(error),
+        }
+    }
+
+    fn delete_factor(&mut self, id: &str) {
+        match self.send(Command::FactorDelete { id: id.into() }) {
+            Ok(ResponseData::Ok) => {
+                self.set_ok("factor deleted");
+                self.refresh();
+            }
+            Ok(_) => self.set_error("unexpected factor response"),
+            Err(error) => self.set_error(error),
+        }
+    }
+
+    fn create_profile(&mut self) {
+        let form = &self.profile_form;
+        let mut factor_ids = Vec::new();
+        let mut credentials = Vec::new();
+        for (factor_id, selected) in &form.selected {
+            if !*selected {
+                continue;
+            }
+            let Some(factor) = self.factor_by_id(factor_id) else {
+                continue;
+            };
+            factor_ids.push(factor.id.clone());
+            if !factor.functional {
+                continue;
+            }
+            let secret = match factor.kind {
+                FactorKind::Password => match form.credentials.get(factor_id) {
+                    Some(secret) if !secret.is_empty() => secret.as_bytes().to_vec(),
+                    _ => {
+                        self.set_error(format!(
+                            "password required for factor '{}'",
+                            factor.identifier
+                        ));
+                        return;
+                    }
+                },
+                FactorKind::File => match form.credentials.get(factor_id) {
+                    Some(path) if !path.is_empty() => match fs::read(path) {
+                        Ok(bytes) => bytes,
+                        Err(error) => {
+                            self.set_error(format!(
+                                "failed to read file for factor '{}': {error}",
+                                factor.identifier
+                            ));
+                            return;
+                        }
+                    },
+                    _ => {
+                        self.set_error(format!(
+                            "file path required for factor '{}'",
+                            factor.identifier
+                        ));
+                        return;
+                    }
+                },
+                FactorKind::Bluetooth | FactorKind::Fingerprint => continue,
+            };
+            credentials.push(FactorCredential {
+                factor_id: factor.id.clone(),
+                secret,
+            });
+        }
+        if factor_ids.is_empty() {
+            self.set_error("select at least one factor");
+            return;
+        }
+        let unlock_window_secs = match form.unlock_window_secs.trim().parse::<u64>() {
+            Ok(value) => value,
+            Err(_) => {
+                self.set_error("unlock window must be a non-negative integer");
+                return;
+            }
+        };
+        let command = Command::ProfileAdd {
+            identifier: form.identifier.clone(),
+            name: form.name.clone(),
+            description: form.description.clone(),
+            unlock_window_secs,
+            factor_ids,
+            credentials,
+        };
+        match self.send(command) {
+            Ok(ResponseData::ProfileId(_)) => {
+                self.profile_form.clear_credentials();
+                self.profile_form = ProfileForm::default();
+                self.set_ok("profile created");
+                self.refresh();
+            }
+            Ok(_) => self.set_error("unexpected profile response"),
+            Err(error) => self.set_error(error),
+        }
+    }
+
+    fn update_profile(&mut self) {
+        let Some(id) = self.profile_form.editing_id.clone() else {
+            return;
+        };
+        let unlock_window_secs = match self.profile_form.unlock_window_secs.trim().parse::<u64>() {
+            Ok(value) => value,
+            Err(_) => {
+                self.set_error("unlock window must be a non-negative integer");
+                return;
+            }
+        };
+        let command = Command::ProfileEdit {
+            id,
+            identifier: Some(self.profile_form.identifier.clone()),
+            name: Some(self.profile_form.name.clone()),
+            description: Some(self.profile_form.description.clone()),
+            unlock_window_secs: Some(unlock_window_secs),
+        };
+        match self.send(command) {
+            Ok(ResponseData::Ok) => {
+                self.set_ok("profile updated");
+                self.refresh();
+            }
+            Ok(_) => self.set_error("unexpected profile response"),
+            Err(error) => self.set_error(error),
+        }
+    }
+
+    fn set_profile_enabled(&mut self, id: &str, enabled: bool) {
+        let command = if enabled {
+            Command::ProfileEnable { id: id.into() }
+        } else {
+            Command::ProfileDisable { id: id.into() }
+        };
+        match self.send(command) {
+            Ok(ResponseData::Ok) => {
+                self.set_ok(if enabled {
+                    "profile enabled"
+                } else {
+                    "profile disabled"
+                });
+                self.refresh();
+            }
+            Ok(_) => self.set_error("unexpected profile response"),
+            Err(error) => self.set_error(error),
+        }
+    }
+
+    fn delete_profile(&mut self, id: &str) {
+        match self.send(Command::ProfileDelete { id: id.into() }) {
+            Ok(ResponseData::Ok) => {
+                self.set_ok("profile deleted");
+                self.refresh();
+            }
+            Ok(_) => self.set_error("unexpected profile response"),
+            Err(error) => self.set_error(error),
+        }
+    }
+
+    fn unlock_master(&mut self) {
+        if self.master_password.is_empty() {
+            self.set_error("MASTERKEY password is required");
+            return;
+        }
+        let command = Command::Unlock(UnlockMethod::Master {
+            password: self.master_password.clone(),
+        });
+        match self.send(command) {
+            Ok(ResponseData::Ok) => {
+                self.master_password.zeroize();
+                self.set_ok("vault unlocked");
+                self.refresh();
+            }
+            Ok(_) => self.set_error("unexpected unlock response"),
+            Err(error) => self.set_error(error),
+        }
+    }
+
+    fn unlock_profile(&mut self, id: &str) {
+        let Some(profile) = self.profile_by_id(id).cloned() else {
+            self.set_error("profile no longer exists");
+            return;
+        };
+        let mut credentials = Vec::new();
+        for factor in &profile.factors {
+            if !factor.functional {
+                continue;
+            }
+            let secret = match factor.kind {
+                FactorKind::Password => match self.unlock_credentials.get(&factor.id) {
+                    Some(secret) if !secret.is_empty() => secret.as_bytes().to_vec(),
+                    _ => {
+                        self.set_error(format!(
+                            "password required for factor '{}'",
+                            factor.identifier
+                        ));
+                        return;
+                    }
+                },
+                FactorKind::File => match self.unlock_credentials.get(&factor.id) {
+                    Some(path) if !path.is_empty() => match fs::read(path) {
+                        Ok(bytes) => bytes,
+                        Err(error) => {
+                            self.set_error(format!(
+                                "failed to read file for factor '{}': {error}",
+                                factor.identifier
+                            ));
+                            return;
+                        }
+                    },
+                    _ => {
+                        self.set_error(format!(
+                            "file path required for factor '{}'",
+                            factor.identifier
+                        ));
+                        return;
+                    }
+                },
+                FactorKind::Bluetooth | FactorKind::Fingerprint => continue,
+            };
+            credentials.push(FactorCredential {
+                factor_id: factor.id.clone(),
+                secret,
+            });
+        }
+        match self.send(Command::Unlock(UnlockMethod::Profile {
+            id: id.into(),
+            credentials,
+        })) {
+            Ok(ResponseData::Ok) => {
+                for secret in self.unlock_credentials.values_mut() {
+                    secret.zeroize();
+                }
+                self.unlock_credentials.clear();
+                self.set_ok("vault unlocked");
+                self.refresh();
+            }
+            Ok(_) => self.set_error("unexpected unlock response"),
+            Err(error) => self.set_error(error),
+        }
+    }
+
+    fn lock(&mut self) {
+        match self.send(Command::Lock) {
+            Ok(ResponseData::Ok) => {
+                self.unlock_choice = None;
+                self.master_password.zeroize();
+                self.unlock_credentials.clear();
+                self.set_ok("vault locked");
+                self.refresh();
+            }
+            Ok(_) => self.set_error("unexpected lock response"),
+            Err(error) => self.set_error(error),
+        }
+    }
+
+    fn render_unlock(&mut self, ui: &mut egui::Ui) {
+        let Some(status) = self.status.clone() else {
+            ui.label("Start the secretd daemon, then refresh.");
+            return;
+        };
+        ui.heading(if status.unlocked {
+            "Vault unlocked"
+        } else {
+            "Unlock vault"
+        });
+        ui.label(format!(
+            "state: {}   idle: {}   unlock window: {}s",
+            status.vault_state,
+            status
+                .screen_idle_secs
+                .map(|idle| format!("{idle}s"))
+                .unwrap_or_else(|| "unknown".into()),
+            status.unlock_window_secs
+        ));
+        if status.unlocked {
+            if ui.button("Lock vault").clicked() {
+                self.lock();
+            }
+            return;
+        }
+
+        let mut unlock_master = false;
+        let mut unlock_profile = None;
+        let master_allowed = status.master_unlock_allowed;
+        if !master_allowed && matches!(self.unlock_choice, Some(UnlockChoice::Master)) {
+            self.unlock_choice = None;
+            self.master_password.zeroize();
+        }
+        ui.separator();
+        ui.horizontal(|ui| {
+            let selected = matches!(self.unlock_choice, Some(UnlockChoice::Master));
+            if master_allowed {
+                if ui.selectable_label(selected, "MASTERKEY").clicked() {
+                    self.unlock_choice = Some(UnlockChoice::Master);
+                }
+            } else {
+                ui.add_enabled(
+                    false,
+                    egui::Button::selectable(false, "MASTERKEY (profile unlock required)"),
+                );
+            }
+        });
+        if !master_allowed {
+            ui.label(
+                "MASTERKEY is disabled while the screen is active and an enabled profile exists.",
+            );
+        }
+        if matches!(self.unlock_choice, Some(UnlockChoice::Master)) {
+            ui.horizontal(|ui| {
+                ui.label("MASTERKEY:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.master_password)
+                        .password(true)
+                        .hint_text("master password"),
+                );
+                unlock_master = ui.button("Unlock with MASTERKEY").clicked();
+            });
+        }
+
+        ui.separator();
+        ui.heading("Profiles");
+        for profile in self.profiles.clone() {
+            let selected =
+                matches!(&self.unlock_choice, Some(UnlockChoice::Profile(id)) if *id == profile.id);
+            let label = format!(
+                "{}  [{}]  window={}s  factors={}",
+                profile.identifier,
+                if profile.enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                },
+                profile.unlock_window_secs,
+                profile
+                    .factors
+                    .iter()
+                    .map(|factor| factor.identifier.clone())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            ui.horizontal(|ui| {
+                if profile.enabled {
+                    if ui.selectable_label(selected, label).clicked() {
+                        self.unlock_choice = Some(UnlockChoice::Profile(profile.id.clone()));
+                        self.unlock_credentials.clear();
+                    }
+                } else {
+                    ui.add_enabled(
+                        false,
+                        egui::Button::selectable(
+                            false,
+                            egui::RichText::new(label).color(egui::Color32::GRAY),
+                        ),
+                    );
+                }
+            });
+            if selected {
+                for factor in &profile.factors {
+                    if !factor.functional {
+                        continue;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(format!("{} ({}):", factor.identifier, factor.kind));
+                        let value = self
+                            .unlock_credentials
+                            .entry(factor.id.clone())
+                            .or_default();
+                        let hint = match factor.kind {
+                            FactorKind::File => "file path",
+                            _ => "password",
+                        };
+                        ui.add(
+                            egui::TextEdit::singleline(value)
+                                .password(factor.kind == FactorKind::Password)
+                                .hint_text(hint),
+                        );
+                    });
+                }
+                unlock_profile = Some(profile.id);
+            }
+        }
+        if let Some(id) = unlock_profile {
+            if ui.button("Unlock with profile").clicked() {
+                self.unlock_profile(&id);
+            }
+        }
+        if unlock_master {
+            self.unlock_master();
+        }
+    }
+
+    fn render_factors(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Factors");
+        let mut edit = None;
+        let mut delete = None;
+        egui::ScrollArea::vertical()
+            .max_height(220.0)
+            .show(ui, |ui| {
+                for factor in self.factors.clone() {
+                    ui.horizontal(|ui| {
+                        ui.label(format!(
+                            "{}  [{}]{}  profiles={}  {}",
+                            factor.identifier,
+                            factor.kind,
+                            factor
+                                .password_mode
+                                .map(|mode| format!(" mode={mode}"))
+                                .unwrap_or_default(),
+                            factor.profile_count,
+                            if factor.functional {
+                                "functional"
+                            } else {
+                                "non-functional"
+                            }
+                        ));
+                        if ui.small_button("Edit").clicked() {
+                            edit = Some(factor.id.clone());
+                        }
+                        if ui.small_button("Delete").clicked() {
+                            delete = Some(factor.id.clone());
+                        }
+                    });
+                }
+            });
+        if let Some(id) = edit {
+            if let Some(factor) = self.factor_by_id(&id).cloned() {
+                self.factor_form = FactorForm::from_factor(&factor);
+            }
+        }
+        if let Some(id) = delete {
+            self.pending_delete = Some(DeleteTarget::Factor(id));
+        }
+
+        ui.separator();
+        let editing = self.factor_form.editing_id.is_some();
+        ui.heading(if editing { "Edit factor" } else { "New factor" });
+        egui::Grid::new("factor-form")
+            .num_columns(2)
+            .show(ui, |ui| {
+                ui.label("Identifier");
+                ui.text_edit_singleline(&mut self.factor_form.identifier);
+                ui.end_row();
+                ui.label("Name");
+                ui.text_edit_singleline(&mut self.factor_form.name);
+                ui.end_row();
+                ui.label("Description");
+                ui.text_edit_singleline(&mut self.factor_form.description);
+                ui.end_row();
+                ui.label("Kind");
+                ui.add_enabled_ui(!editing, |ui| {
+                    egui::ComboBox::from_id_salt("factor-kind")
+                        .selected_text(self.factor_form.kind.as_str())
+                        .show_ui(ui, |ui| {
+                            for kind in [
+                                FactorKind::Password,
+                                FactorKind::File,
+                                FactorKind::Bluetooth,
+                                FactorKind::Fingerprint,
+                            ] {
+                                ui.selectable_value(
+                                    &mut self.factor_form.kind,
+                                    kind,
+                                    kind.as_str(),
+                                );
+                            }
+                        });
+                });
+                ui.end_row();
+                if self.factor_form.kind == FactorKind::Password {
+                    ui.label("Password mode");
+                    egui::ComboBox::from_id_salt("password-mode")
+                        .selected_text(self.factor_form.password_mode.as_str())
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.factor_form.password_mode,
+                                PasswordMode::Session,
+                                "session",
+                            );
+                            ui.selectable_value(
+                                &mut self.factor_form.password_mode,
+                                PasswordMode::Retained,
+                                "retained",
+                            );
+                        });
+                    ui.end_row();
+                }
+            });
+
+        let mut create = false;
+        let mut update = false;
+        let mut change_secret = false;
+        if editing {
+            ui.horizontal(|ui| {
+                update = ui.button("Update metadata").clicked();
+            });
+            ui.separator();
+            ui.label("Change secret");
+            egui::Grid::new("factor-secret-form")
+                .num_columns(2)
+                .show(ui, |ui| {
+                    ui.label("Old secret");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.factor_form.old_secret)
+                            .password(self.factor_form.kind == FactorKind::Password)
+                            .hint_text(if self.factor_form.kind == FactorKind::File {
+                                "old file path"
+                            } else {
+                                "old password"
+                            }),
+                    );
+                    ui.end_row();
+                    ui.label("New secret");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.factor_form.new_secret)
+                            .password(self.factor_form.kind == FactorKind::Password)
+                            .hint_text(if self.factor_form.kind == FactorKind::File {
+                                "new file path"
+                            } else {
+                                "new password"
+                            }),
+                    );
+                    ui.end_row();
+                    if self.factor_form.kind == FactorKind::Password {
+                        ui.label("Confirm new secret");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.factor_form.new_secret_confirm)
+                                .password(true),
+                        );
+                        ui.end_row();
+                    }
+                });
+            if ui.button("Change secret").clicked() {
+                change_secret = true;
+            }
+        } else {
+            match self.factor_form.kind {
+                FactorKind::Password => {
+                    egui::Grid::new("factor-password-form")
+                        .num_columns(2)
+                        .show(ui, |ui| {
+                            ui.label("Password");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.factor_form.password)
+                                    .password(true),
+                            );
+                            ui.end_row();
+                            ui.label("Confirm password");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.factor_form.password_confirm)
+                                    .password(true),
+                            );
+                            ui.end_row();
+                        });
+                }
+                FactorKind::File => {
+                    ui.horizontal(|ui| {
+                        ui.label("File path");
+                        ui.text_edit_singleline(&mut self.factor_form.file_path);
+                    });
+                }
+                FactorKind::Bluetooth | FactorKind::Fingerprint => {
+                    ui.label("This factor is metadata-only until a provider is implemented.");
+                }
+            }
+            create = ui.button("Create factor").clicked();
+        }
+
+        if create {
+            self.create_factor();
+        }
+        if update {
+            self.update_factor_metadata();
+        }
+        if change_secret {
+            self.change_factor_secret();
+        }
+        if editing && ui.button("New factor").clicked() {
+            self.factor_form = FactorForm::default();
+        }
+    }
+
+    fn render_profiles(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Profiles");
+        let mut edit = None;
+        let mut delete = None;
+        let mut enable = None;
+        let mut disable = None;
+        egui::ScrollArea::vertical()
+            .max_height(220.0)
+            .show(ui, |ui| {
+                for profile in self.profiles.clone() {
+                    ui.horizontal(|ui| {
+                        ui.label(format!(
+                            "{}  [{}]  window={}s  factors={}",
+                            profile.identifier,
+                            if profile.enabled {
+                                "enabled"
+                            } else {
+                                "disabled"
+                            },
+                            profile.unlock_window_secs,
+                            profile
+                                .factors
+                                .iter()
+                                .map(|factor| factor.identifier.clone())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ));
+                        if ui.small_button("Edit").clicked() {
+                            edit = Some(profile.id.clone());
+                        }
+                        if profile.enabled {
+                            if ui.small_button("Disable").clicked() {
+                                disable = Some(profile.id.clone());
+                            }
+                        } else if ui.small_button("Enable").clicked() {
+                            enable = Some(profile.id.clone());
+                        }
+                        if ui.small_button("Delete").clicked() {
+                            delete = Some(profile.id.clone());
+                        }
+                    });
+                }
+            });
+        if let Some(id) = edit {
+            if let Some(profile) = self.profile_by_id(&id).cloned() {
+                self.profile_form = ProfileForm::from_profile(&profile);
+            }
+        }
+        if let Some(id) = enable {
+            self.set_profile_enabled(&id, true);
+        }
+        if let Some(id) = disable {
+            self.set_profile_enabled(&id, false);
+        }
+        if let Some(id) = delete {
+            self.pending_delete = Some(DeleteTarget::Profile(id));
+        }
+
+        ui.separator();
+        let editing = self.profile_form.editing_id.is_some();
+        ui.heading(if editing {
+            "Edit profile"
+        } else {
+            "New profile"
+        });
+        egui::Grid::new("profile-form")
+            .num_columns(2)
+            .show(ui, |ui| {
+                ui.label("Identifier");
+                ui.text_edit_singleline(&mut self.profile_form.identifier);
+                ui.end_row();
+                ui.label("Name");
+                ui.text_edit_singleline(&mut self.profile_form.name);
+                ui.end_row();
+                ui.label("Description");
+                ui.text_edit_singleline(&mut self.profile_form.description);
+                ui.end_row();
+                ui.label("Unlock window (seconds)");
+                ui.text_edit_singleline(&mut self.profile_form.unlock_window_secs);
+                ui.end_row();
+            });
+
+        let mut create = false;
+        let mut update = false;
+        if editing {
+            update = ui.button("Update profile").clicked();
+            if ui.button("New profile").clicked() {
+                self.profile_form = ProfileForm::default();
+            }
+        } else {
+            ui.separator();
+            ui.label("Factors (AND within this profile)");
+            egui::ScrollArea::vertical()
+                .max_height(180.0)
+                .show(ui, |ui| {
+                    for factor in self.factors.clone() {
+                        let selected = self
+                            .profile_form
+                            .selected
+                            .entry(factor.id.clone())
+                            .or_insert(false);
+                        ui.horizontal(|ui| {
+                            ui.checkbox(
+                                selected,
+                                format!(
+                                    "{}  [{}]{}",
+                                    factor.identifier,
+                                    factor.kind,
+                                    if factor.functional {
+                                        ""
+                                    } else {
+                                        " (non-functional)"
+                                    }
+                                ),
+                            );
+                        });
+                        if *selected && factor.functional {
+                            ui.horizontal(|ui| {
+                                ui.label(format!("  {}:", factor.identifier));
+                                let value = self
+                                    .profile_form
+                                    .credentials
+                                    .entry(factor.id.clone())
+                                    .or_default();
+                                let hint = match factor.kind {
+                                    FactorKind::File => "file path",
+                                    _ => "password",
+                                };
+                                ui.add(
+                                    egui::TextEdit::singleline(value)
+                                        .password(factor.kind == FactorKind::Password)
+                                        .hint_text(hint),
+                                );
+                            });
+                        }
+                    }
+                });
+            create = ui.button("Create profile").clicked();
+        }
+        if create {
+            self.create_profile();
+        }
+        if update {
+            self.update_profile();
+        }
+    }
+
+    fn render_delete_confirmation(&mut self, ui: &mut egui::Ui) {
+        let Some(target) = self.pending_delete.clone() else {
+            return;
+        };
+        let (kind, label) = match &target {
+            DeleteTarget::Factor(id) => (
+                "factor",
+                self.factor_by_id(id)
+                    .map(|factor| factor.identifier.clone())
+                    .unwrap_or_else(|| id.clone()),
+            ),
+            DeleteTarget::Profile(id) => (
+                "profile",
+                self.profile_by_id(id)
+                    .map(|profile| profile.identifier.clone())
+                    .unwrap_or_else(|| id.clone()),
+            ),
+        };
+        ui.separator();
+        ui.colored_label(egui::Color32::YELLOW, format!("Delete {kind} '{label}'?"));
+        let mut confirm = false;
+        let mut cancel = false;
+        ui.horizontal(|ui| {
+            confirm = ui.button("Confirm delete").clicked();
+            cancel = ui.button("Cancel").clicked();
+        });
+        if confirm {
+            match target {
+                DeleteTarget::Factor(id) => self.delete_factor(&id),
+                DeleteTarget::Profile(id) => self.delete_profile(&id),
+            }
+            self.pending_delete = None;
+        } else if cancel {
+            self.pending_delete = None;
+        }
+    }
+}
+
+impl eframe::App for GuiApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let mut refresh = false;
+        ui.horizontal(|ui| {
+            ui.heading("secretd");
+            if let Some(status) = &self.status {
+                ui.label(format!(
+                    "{}  factors={}  profiles={}  entries={}",
+                    status.vault_state, status.factors, status.profiles, status.entries
+                ));
+            } else {
+                ui.label("daemon unavailable");
+            }
+            if ui.button("Refresh").clicked() {
+                refresh = true;
+            }
+        });
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.tab, Tab::Unlock, "Unlock");
+            ui.selectable_value(&mut self.tab, Tab::Factors, "Factors");
+            ui.selectable_value(&mut self.tab, Tab::Profiles, "Profiles");
+        });
+        ui.separator();
+        match self.tab {
+            Tab::Unlock => self.render_unlock(ui),
+            Tab::Factors => self.render_factors(ui),
+            Tab::Profiles => self.render_profiles(ui),
+        }
+        self.render_delete_confirmation(ui);
+        if let Some(notice) = &self.notice {
+            ui.separator();
+            let color = if notice.error {
+                egui::Color32::LIGHT_RED
+            } else {
+                egui::Color32::LIGHT_GREEN
+            };
+            ui.colored_label(color, &notice.text);
+        }
+        if refresh {
+            self.refresh();
+        }
+    }
+}
+
+fn new_request_id() -> String {
+    random_bytes::<8>()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Start the general graphical client.
+pub fn run(socket: Option<PathBuf>) -> Result<(), String> {
+    if !crate::cli::commands::gui_session_available() {
+        return Err("no graphical session available".into());
+    }
+    let socket = socket.unwrap_or_else(crate::cli::commands::default_socket_path);
+    let app = GuiApp::new(socket);
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("secretd")
+            .with_inner_size([1100.0, 800.0])
+            .with_min_inner_size([860.0, 600.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "secretd",
+        options,
+        Box::new(move |_creation_context| Ok(Box::new(app))),
+    )
+    .map_err(|error| format!("failed to open GUI: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gui_starts_without_daemon_and_reports_error() {
+        let app = GuiApp::new(PathBuf::from("/nonexistent/secretd.sock"));
+        assert!(app.status.is_none());
+        assert!(app.notice.as_ref().is_some_and(|notice| notice.error));
+    }
+
+    #[test]
+    fn request_ids_are_unique_and_hex_encoded() {
+        let first = new_request_id();
+        let second = new_request_id();
+        assert_eq!(first.len(), 16);
+        assert_ne!(first, second);
+        assert!(first.chars().all(|ch| ch.is_ascii_hexdigit()));
+    }
+}

@@ -208,6 +208,7 @@ async fn daemon_end_to_end() {
             identifier: "laptop".into(),
             name: "laptop".into(),
             description: String::new(),
+            unlock_window_secs: 0,
             factor_ids: vec![password_factor.clone(), bluetooth_factor.clone()],
             credentials: vec![FactorCredential {
                 factor_id: password_factor.clone(),
@@ -229,6 +230,7 @@ async fn daemon_end_to_end() {
             identifier: "dummy-only".into(),
             name: "dummy".into(),
             description: String::new(),
+            unlock_window_secs: 0,
             factor_ids: vec![bluetooth_factor.clone(), fingerprint_factor.clone()],
             credentials: Vec::new(),
         },
@@ -252,6 +254,35 @@ async fn daemon_end_to_end() {
         }
         _ => panic!("expected profiles"),
     }
+
+    send(
+        &socket_path,
+        Command::ProfileEdit {
+            id: profile_id.clone(),
+            identifier: None,
+            name: None,
+            description: None,
+            unlock_window_secs: Some(3600),
+        },
+    )
+    .await
+    .unwrap();
+    match send(&socket_path, Command::ProfileList).await.unwrap() {
+        ResponseData::Profiles(list) => assert_eq!(list[0].unlock_window_secs, 3600),
+        _ => panic!("expected profiles"),
+    }
+    send(
+        &socket_path,
+        Command::ProfileEdit {
+            id: profile_id.clone(),
+            identifier: None,
+            name: None,
+            description: None,
+            unlock_window_secs: Some(0),
+        },
+    )
+    .await
+    .unwrap();
 
     // Changing the factor secret rewraps the profile share.
     send(

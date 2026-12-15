@@ -176,17 +176,23 @@ fn handle_command(
     let mut guard = state.lock().map_err(|_| ProtocolError::Internal)?;
     let st = &mut *guard;
 
-    let status = |st: &DaemonState| StatusInfo {
+    let status = |st: &DaemonState, screen_idle: Option<Duration>| StatusInfo {
         vault_state: st.vault_state().label().to_string(),
         unlocked: st.vault.is_unlocked(),
         factors: st.vault.factor_count(),
         profiles: st.vault.profile_count(),
         entries: st.vault.entry_count(),
         session_ttl_secs: st.session.session_ttl.as_secs(),
+        screen_idle_secs: screen_idle.map(|idle| idle.as_secs()),
+        unlock_window_secs: st.vault.effective_unlock_window_secs(),
+        master_unlock_allowed: st.vault.master_unlock_allowed(screen_idle),
     };
 
     match command {
-        Command::Status => Ok(ResponseData::Status(status(st))),
+        Command::Status => {
+            let screen_idle = super::idle::screen_idle();
+            Ok(ResponseData::Status(status(st, screen_idle)))
+        }
 
         Command::Unlock(method) => {
             if !st.session.can_attempt() {
@@ -195,6 +201,9 @@ fn handle_command(
             let result = match method {
                 UnlockMethod::Master { password } => {
                     let password = Zeroizing::new(password);
+                    if !st.vault.master_unlock_allowed(super::idle::screen_idle()) {
+                        return Err(ProtocolError::ProfileUnlockRequired);
+                    }
                     st.vault.unlock_master(&password)
                 }
                 UnlockMethod::Profile { id, credentials } => {
@@ -363,19 +372,39 @@ fn handle_command(
             identifier,
             name,
             description,
+            unlock_window_secs,
             factor_ids,
             credentials,
         } => {
             let mut credentials = credentials;
-            let result =
-                st.vault
-                    .create_profile(identifier, name, description, &factor_ids, &credentials);
+            let result = st.vault.create_profile_with_window(
+                identifier,
+                name,
+                description,
+                &factor_ids,
+                &credentials,
+                unlock_window_secs,
+            );
             for credential in credentials.iter_mut() {
                 credential.secret.zeroize();
             }
             let id = result.map_err(|e| map_vault_error(&e))?;
             st.session.touch();
             Ok(ResponseData::ProfileId(id))
+        }
+
+        Command::ProfileEdit {
+            id,
+            identifier,
+            name,
+            description,
+            unlock_window_secs,
+        } => {
+            st.vault
+                .update_profile(&id, identifier, name, description, unlock_window_secs)
+                .map_err(|e| map_vault_error(&e))?;
+            st.session.touch();
+            Ok(ResponseData::Ok)
         }
 
         Command::ProfileDelete { id } => {

@@ -61,6 +61,14 @@ pub enum Commands {
         #[command(subcommand)]
         command: ProfileCmd,
     },
+    /// Open the graphical unlock and factor/profile management client.
+    Gui(GuiArgs),
+}
+
+#[derive(Args)]
+pub struct GuiArgs {
+    #[arg(long)]
+    pub socket: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -295,6 +303,7 @@ pub struct FactorRefArgs {
 #[derive(Subcommand)]
 pub enum ProfileCmd {
     Add(ProfileAddArgs),
+    Edit(ProfileEditArgs),
     Delete(ProfileRefArgs),
     Enable(ProfileRefArgs),
     Disable(ProfileRefArgs),
@@ -312,9 +321,33 @@ pub struct ProfileAddArgs {
     pub name: String,
     #[arg(long, default_value = "")]
     pub description: String,
+    /// Screen-idle seconds during which MASTERKEY unlock is disabled.
+    #[arg(long = "unlock-window-secs", default_value_t = 0)]
+    pub unlock_window_secs: u64,
     /// Factor identifier; append =PATH for file factors. Repeat for multiple factors.
     #[arg(long = "factor", value_name = "IDENTIFIER[=PATH]")]
     pub factor: Vec<String>,
+}
+
+#[derive(Args)]
+pub struct ProfileEditArgs {
+    #[arg(long)]
+    pub socket: Option<PathBuf>,
+    /// System-generated profile id.
+    pub id: Option<String>,
+    /// Locate the profile by its user-supplied identifier.
+    #[arg(long)]
+    pub identifier: Option<String>,
+    /// Replacement user-supplied identifier.
+    #[arg(long = "new-identifier")]
+    pub new_identifier: Option<String>,
+    #[arg(long)]
+    pub name: Option<String>,
+    #[arg(long)]
+    pub description: Option<String>,
+    /// Screen-idle seconds during which MASTERKEY unlock is disabled.
+    #[arg(long = "unlock-window-secs")]
+    pub unlock_window_secs: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
@@ -385,10 +418,11 @@ pub async fn run(cli: Cli) -> Result<(), String> {
         Commands::Entry { command } => cmd_entry(command).await,
         Commands::Factor { command } => cmd_factor(command).await,
         Commands::Profile { command } => cmd_profile(command).await,
+        Commands::Gui(args) => crate::gui::run(args.socket),
     }
 }
 
-fn default_socket_path() -> PathBuf {
+pub(crate) fn default_socket_path() -> PathBuf {
     if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") {
         PathBuf::from(dir).join("secretd.sock")
     } else {
@@ -463,7 +497,7 @@ fn prompt_secret(prompt: &str) -> Result<Zeroizing<String>, String> {
         .map_err(|e| format!("failed to read secret: {e}"))
 }
 
-fn gui_session_available() -> bool {
+pub(crate) fn gui_session_available() -> bool {
     std::env::var_os("DISPLAY").is_some()
         || std::env::var_os("WAYLAND_DISPLAY").is_some()
         || cfg!(target_os = "macos")
@@ -1291,6 +1325,7 @@ async fn cmd_profile(command: ProfileCmd) -> Result<(), String> {
                     identifier: args.identifier,
                     name: args.name,
                     description: args.description,
+                    unlock_window_secs: args.unlock_window_secs,
                     factor_ids,
                     credentials,
                 },
@@ -1303,6 +1338,24 @@ async fn cmd_profile(command: ProfileCmd) -> Result<(), String> {
                 }
                 _ => Err("unexpected response from daemon".into()),
             }
+        }
+        ProfileCmd::Edit(args) => {
+            let socket = resolve_socket(args.socket);
+            ensure_unlocked(&socket).await?;
+            let profile = resolve_profile(&socket, args.id, args.identifier).await?;
+            cmd_simple(
+                SocketArgs {
+                    socket: Some(socket),
+                },
+                Command::ProfileEdit {
+                    id: profile.id,
+                    identifier: args.new_identifier,
+                    name: args.name,
+                    description: args.description,
+                    unlock_window_secs: args.unlock_window_secs,
+                },
+            )
+            .await
         }
         ProfileCmd::Delete(args) => {
             let locator = resource_locator("a profile", args.id, args.identifier)?;
@@ -1391,6 +1444,14 @@ fn print_status(info: &StatusInfo) {
     println!("profiles: {}", info.profiles);
     println!("entries: {}", info.entries);
     println!("session_ttl_secs: {}", info.session_ttl_secs);
+    println!(
+        "screen_idle_secs: {}",
+        info.screen_idle_secs
+            .map(|idle| idle.to_string())
+            .unwrap_or_else(|| "unknown".into())
+    );
+    println!("unlock_window_secs: {}", info.unlock_window_secs);
+    println!("master_unlock_allowed: {}", info.master_unlock_allowed);
 }
 
 fn print_entries(entries: &[EntrySummary]) {
@@ -1437,7 +1498,7 @@ fn print_profiles(profiles: &[ProfileSummary]) {
             .collect::<Vec<_>>()
             .join(",");
         println!(
-            "{}\t{}\t{}\t{}\tfactors={}",
+            "{}\t{}\t{}\t{}\twindow={}s\tfactors={}",
             profile.id,
             profile.identifier,
             if profile.enabled {
@@ -1446,6 +1507,7 @@ fn print_profiles(profiles: &[ProfileSummary]) {
                 "disabled"
             },
             profile.name,
+            profile.unlock_window_secs,
             factors
         );
     }

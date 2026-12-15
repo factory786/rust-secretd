@@ -55,8 +55,16 @@ pub enum Command {
         identifier: String,
         name: String,
         description: String,
+        unlock_window_secs: u64,
         factor_ids: Vec<String>,
         credentials: Vec<FactorCredential>,
+    },
+    ProfileEdit {
+        id: String,
+        identifier: Option<String>,
+        name: Option<String>,
+        description: Option<String>,
+        unlock_window_secs: Option<u64>,
     },
     ProfileDelete {
         id: String,
@@ -144,6 +152,9 @@ pub struct StatusInfo {
     pub profiles: usize,
     pub entries: usize,
     pub session_ttl_secs: u64,
+    pub screen_idle_secs: Option<u64>,
+    pub unlock_window_secs: u64,
+    pub master_unlock_allowed: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -151,6 +162,7 @@ pub enum ProtocolError {
     UnsupportedVersion,
     Locked,
     AuthenticationFailed,
+    ProfileUnlockRequired,
     TooManyAttempts,
     EntryNotFound,
     IdentifierExists,
@@ -178,6 +190,9 @@ impl std::fmt::Display for ProtocolError {
             ProtocolError::UnsupportedVersion => write!(f, "unsupported protocol version"),
             ProtocolError::Locked => write!(f, "vault is locked"),
             ProtocolError::AuthenticationFailed => write!(f, "authentication failed"),
+            ProtocolError::ProfileUnlockRequired => {
+                write!(f, "profile unlock required while the screen is active")
+            }
             ProtocolError::TooManyAttempts => {
                 write!(f, "too many failed attempts; try again later")
             }

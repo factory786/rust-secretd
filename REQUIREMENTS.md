@@ -293,6 +293,18 @@ Support commands for:
 
 Use a versioned, validated IPC protocol with appropriate client authentication and socket permissions.
 
+### Unlock password prompting
+
+The CLI shall support interactive password entry for `unlock`.
+
+- Passwords shall not be supplied through command-line arguments.
+- By default, the CLI shall read passwords from the controlling terminal without echo.
+- `secretd unlock --gui` shall request a graphical password dialog.
+- When standard input is not a terminal, the CLI shall try a graphical dialog before refusing to read a secret.
+- The graphical dialog shall be implemented in-process and shall not invoke external helper programs.
+- The dialog shall mask password input and shall return the secret directly to the CLI process without writing it to disk, logs, or command-line arguments.
+- If GUI prompting is requested or required and no graphical session or GUI backend is available, the CLI shall fail explicitly.
+
 ## 10. Security and Reliability
 
 The implementation shall include:

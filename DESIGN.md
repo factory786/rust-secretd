@@ -1107,6 +1107,15 @@ Interactive password input shall be supported.
 
 Passwords must not be supplied through command-line arguments because they may be exposed through process listings and shell history.
 
+For `unlock`, the CLI shall also support a graphical password dialog:
+
+- `--gui` forces graphical prompting.
+- Without `--gui`, terminal prompting is used when standard input is a terminal.
+- When standard input is not a terminal, the CLI tries the graphical dialog if a graphical session is available.
+- The dialog is implemented in-process with the compiled GUI backend; no external helper program is executed.
+- The dialog masks password input and hands the secret directly to the CLI process in zeroizing memory.
+- If no graphical session or GUI backend is available, the CLI fails explicitly instead of reading a secret from a non-terminal.
+
 ---
 
 # 12. Rust Module Architecture
@@ -1540,8 +1549,11 @@ The implementation shall use maintained Rust libraries.
 
 The initial implementation selects: `tokio`, `clap`, `serde`, `bincode` 1.3,
 `argon2` 0.5, `chacha20poly1305` 0.10, `hkdf` 0.12, `sha2` 0.10, `zeroize` 1,
-`thiserror` 2, `rand` 0.8, `rpassword` 7, and `libc` 0.2. Later phases may add a
-reviewed secret-sharing crate and a file-locking crate.
+`thiserror` 2, `rand` 0.8, `rpassword` 7, `libc` 0.2, and `eframe`/`egui` 0.38.
+Later phases may add a reviewed secret-sharing crate and a file-locking crate.
+
+`eframe`/`egui` provides the in-process graphical password dialog for `unlock`.
+It is compiled into the binary; no external dialog helper process is executed.
 
 Potential initial dependencies:
 
@@ -1558,6 +1570,7 @@ Potential initial dependencies:
 | Zeroization | Zeroize |
 | Secret wrappers | Secrecy |
 | Password input | Rpassword or equivalent |
+| GUI password prompt | eframe / egui |
 | Unix socket | Tokio UnixStream / UnixListener |
 | Error handling | Thiserror |
 

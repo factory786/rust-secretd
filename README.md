@@ -75,9 +75,16 @@ the canonical record of achieved and future goals.
 
 ## Requirements
 
-- Rust 1.85.1 or newer (2021 edition).
+- Rust 1.95 or newer (2021 edition).
 - Linux / Unix. The daemon uses Unix domain sockets and, on Linux, applies
   best-effort process hardening.
+- For the graphical password dialog, a graphical session and the GUI build
+  dependencies. On Debian/Ubuntu:
+
+  ```sh
+  sudo apt install pkg-config libx11-dev libxkbcommon-dev \
+    libxkbcommon-x11-dev libwayland-dev libgl1-mesa-dev libegl1-mesa-dev
+  ```
 
 ## Build
 
@@ -111,6 +118,7 @@ In another terminal, unlock and use the vault:
 
 ```sh
 secretd unlock
+secretd unlock --gui                              # graphical password dialog
 secretd entry add --identifier work-mail --title mail --username alice
 secretd entry get --identifier work-mail          # prints only the secret to stdout
 secretd entry list
@@ -137,8 +145,12 @@ factors and never authenticate. A profile must include at least one `password`
 factor. The legacy `--factors N` shorthand creates `N` password factors.
 
 Passwords are read from a terminal without echo and are never accepted as
-command-line arguments. `entry get` writes only the requested value to stdout;
-status and diagnostics go to stderr.
+command-line arguments. `secretd unlock --gui` uses an in-process graphical
+password dialog instead. When standard input is not a terminal, `unlock` tries
+the dialog automatically if a graphical session is available. The dialog masks
+input and passes the secret directly to the CLI process; no external helper
+program is run. `entry get` writes only the requested value to stdout; status
+and diagnostics go to stderr.
 
 ## Default paths
 

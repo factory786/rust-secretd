@@ -3,7 +3,7 @@ use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::auth::profile::{FactorKind, ProfileSummary};
 use crate::crypto::random_bytes;
@@ -95,6 +95,9 @@ pub struct UnlockArgs {
     /// Unlock using a session profile located by its user-supplied identifier.
     #[arg(long = "profile-identifier")]
     pub profile_identifier: Option<String>,
+    /// Use a graphical password dialog instead of the terminal.
+    #[arg(long)]
+    pub gui: bool,
 }
 
 #[derive(Subcommand)]
@@ -366,6 +369,177 @@ fn prompt_secret(prompt: &str) -> Result<Zeroizing<String>, String> {
         .map_err(|e| format!("failed to read secret: {e}"))
 }
 
+fn gui_session_available() -> bool {
+    std::env::var_os("DISPLAY").is_some()
+        || std::env::var_os("WAYLAND_DISPLAY").is_some()
+        || cfg!(target_os = "macos")
+        || cfg!(target_os = "windows")
+}
+
+struct PasswordPromptApp {
+    prompts: Vec<String>,
+    passwords: Vec<String>,
+    active: usize,
+    sender: Option<std::sync::mpsc::Sender<Option<Vec<Zeroizing<String>>>>>,
+    focus_requested: bool,
+    submitted: bool,
+}
+
+impl PasswordPromptApp {
+    fn new(
+        prompts: Vec<String>,
+        sender: std::sync::mpsc::Sender<Option<Vec<Zeroizing<String>>>>,
+    ) -> Self {
+        let passwords = vec![String::new(); prompts.len()];
+        Self {
+            prompts,
+            passwords,
+            active: 0,
+            sender: Some(sender),
+            focus_requested: false,
+            submitted: false,
+        }
+    }
+
+    fn is_last(&self) -> bool {
+        self.active + 1 >= self.prompts.len()
+    }
+
+    fn submit(&mut self) {
+        if self.submitted || self.passwords[self.active].is_empty() {
+            return;
+        }
+        if !self.is_last() {
+            self.active += 1;
+            self.focus_requested = false;
+            return;
+        }
+        self.submitted = true;
+        let secrets = std::mem::take(&mut self.passwords)
+            .into_iter()
+            .map(Zeroizing::new)
+            .collect();
+        if let Some(sender) = self.sender.take() {
+            let _ = sender.send(Some(secrets));
+        }
+    }
+
+    fn cancel(&mut self) {
+        if self.submitted {
+            return;
+        }
+        self.submitted = true;
+        for password in &mut self.passwords {
+            password.zeroize();
+        }
+        if let Some(sender) = self.sender.take() {
+            let _ = sender.send(None);
+        }
+    }
+}
+
+impl Drop for PasswordPromptApp {
+    fn drop(&mut self) {
+        for password in &mut self.passwords {
+            password.zeroize();
+        }
+    }
+}
+
+impl eframe::App for PasswordPromptApp {
+    fn ui(&mut self, ui: &mut eframe::egui::Ui, _frame: &mut eframe::Frame) {
+        if self.submitted {
+            ui.ctx()
+                .send_viewport_cmd(eframe::egui::ViewportCommand::Close);
+            return;
+        }
+        let mut submit_clicked = false;
+        let mut cancel_clicked = false;
+        eframe::egui::CentralPanel::default().show(ui, |ui| {
+            ui.heading("secretd");
+            if self.prompts.len() > 1 {
+                ui.label(format!(
+                    "Factor {} of {}",
+                    self.active + 1,
+                    self.prompts.len()
+                ));
+            }
+            ui.label(&self.prompts[self.active]);
+            let response = ui.add(
+                eframe::egui::TextEdit::singleline(&mut self.passwords[self.active])
+                    .password(true)
+                    .hint_text("Password"),
+            );
+            if !self.focus_requested {
+                response.request_focus();
+                self.focus_requested = true;
+            }
+            let button = if self.is_last() { "Unlock" } else { "Next" };
+            ui.horizontal(|ui| {
+                submit_clicked = ui
+                    .add_enabled(
+                        !self.passwords[self.active].is_empty(),
+                        eframe::egui::Button::new(button),
+                    )
+                    .clicked();
+                cancel_clicked = ui.button("Cancel").clicked();
+            });
+        });
+        let enter = ui.input(|input| input.key_pressed(eframe::egui::Key::Enter));
+        let escape = ui.input(|input| input.key_pressed(eframe::egui::Key::Escape));
+        if submit_clicked || enter {
+            self.submit();
+        }
+        if cancel_clicked || escape {
+            self.cancel();
+        }
+        if self.submitted {
+            ui.ctx()
+                .send_viewport_cmd(eframe::egui::ViewportCommand::Close);
+        }
+    }
+}
+
+fn prompt_secrets_gui(prompts: &[String]) -> Result<Vec<Zeroizing<String>>, String> {
+    if prompts.is_empty() {
+        return Err("no password prompt requested".into());
+    }
+    if !gui_session_available() {
+        return Err("no graphical session available for password prompt".into());
+    }
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let app = PasswordPromptApp::new(prompts.to_vec(), sender);
+    let options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_title("secretd")
+            .with_inner_size([380.0, 170.0])
+            .with_resizable(false)
+            .with_always_on_top(),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "secretd",
+        options,
+        Box::new(move |_creation_context| Ok(Box::new(app))),
+    )
+    .map_err(|error| format!("failed to open GUI password prompt: {error}"))?;
+    receiver
+        .try_recv()
+        .map_err(|_| "GUI password prompt closed without a result".to_string())?
+        .ok_or_else(|| "GUI password prompt was cancelled".to_string())
+}
+
+fn prompt_unlock_secrets(
+    prompts: &[String],
+    use_gui: bool,
+) -> Result<Vec<Zeroizing<String>>, String> {
+    if use_gui {
+        prompt_secrets_gui(prompts)
+    } else {
+        prompts.iter().map(|prompt| prompt_secret(prompt)).collect()
+    }
+}
+
 fn cmd_init(args: InitArgs) -> Result<(), String> {
     let path = resolve_vault(args.vault);
     if path.exists() {
@@ -443,24 +617,32 @@ fn functional_factor_count(profile: &ProfileSummary) -> usize {
 
 async fn cmd_unlock(args: UnlockArgs) -> Result<(), String> {
     let socket = resolve_socket(args.socket);
+    let use_gui = args.gui || !io::stdin().is_terminal();
     let command = match (args.profile, args.profile_identifier) {
         (None, None) => {
-            let password = prompt_secret("MASTERKEY: ")?;
+            let prompts = vec!["MASTERKEY: ".to_string()];
+            let password = prompt_unlock_secrets(&prompts, use_gui)?
+                .pop()
+                .ok_or_else(|| "no password prompt requested".to_string())?;
             Command::Unlock(UnlockMethod::Master {
                 password: password.to_string(),
             })
         }
         (profile, profile_identifier) => {
             let (id, factors) = resolve_profile(&socket, profile, profile_identifier).await?;
-            let mut credentials = Vec::with_capacity(factors);
-            for index in 0..factors {
-                let prompt = if factors == 1 {
-                    "Profile password: ".to_string()
-                } else {
-                    format!("Profile factor {} password: ", index + 1)
-                };
-                credentials.push(prompt_secret(&prompt)?.to_string());
-            }
+            let prompts = (0..factors)
+                .map(|index| {
+                    if factors == 1 {
+                        "Profile password: ".to_string()
+                    } else {
+                        format!("Profile factor {} password: ", index + 1)
+                    }
+                })
+                .collect::<Vec<_>>();
+            let credentials = prompt_unlock_secrets(&prompts, use_gui)?
+                .into_iter()
+                .map(|secret| secret.to_string())
+                .collect();
             Command::Unlock(UnlockMethod::Profile { id, credentials })
         }
     };
@@ -875,5 +1057,84 @@ fn print_profiles(profiles: &[ProfileSummary]) {
             profile.name,
             factors
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prompt_app(
+        prompts: &[&str],
+    ) -> (
+        PasswordPromptApp,
+        std::sync::mpsc::Receiver<Option<Vec<Zeroizing<String>>>>,
+    ) {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        (
+            PasswordPromptApp::new(
+                prompts.iter().map(|prompt| prompt.to_string()).collect(),
+                sender,
+            ),
+            receiver,
+        )
+    }
+
+    #[test]
+    fn gui_prompt_submits_secret() {
+        let (mut app, receiver) = prompt_app(&["MASTERKEY: "]);
+        app.passwords[0] = "s3cret".into();
+        app.submit();
+
+        let secrets = receiver.try_recv().unwrap().unwrap();
+        assert_eq!(secrets.len(), 1);
+        assert_eq!(secrets[0].as_str(), "s3cret");
+        assert!(app.passwords.is_empty());
+        assert!(app.submitted);
+
+        app.submit();
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn gui_prompt_advances_through_factors() {
+        let (mut app, receiver) = prompt_app(&["Factor one: ", "Factor two: "]);
+        app.passwords[0] = "first".into();
+        app.submit();
+
+        assert_eq!(app.active, 1);
+        assert!(!app.submitted);
+        assert!(receiver.try_recv().is_err());
+
+        app.passwords[1] = "second".into();
+        app.submit();
+
+        let secrets = receiver.try_recv().unwrap().unwrap();
+        assert_eq!(secrets.len(), 2);
+        assert_eq!(secrets[0].as_str(), "first");
+        assert_eq!(secrets[1].as_str(), "second");
+        assert!(app.submitted);
+    }
+
+    #[test]
+    fn gui_prompt_cancel_returns_none() {
+        let (mut app, receiver) = prompt_app(&["Factor one: ", "Factor two: "]);
+        app.passwords[0] = "first".into();
+        app.passwords[1] = "second".into();
+        app.cancel();
+
+        assert!(receiver.try_recv().unwrap().is_none());
+        assert!(app.passwords.iter().all(String::is_empty));
+        assert!(app.submitted);
+    }
+
+    #[test]
+    fn gui_prompt_rejects_empty_secret() {
+        let (mut app, receiver) = prompt_app(&["MASTERKEY: "]);
+        app.submit();
+
+        assert!(receiver.try_recv().is_err());
+        assert!(!app.submitted);
+        assert_eq!(app.active, 0);
     }
 }

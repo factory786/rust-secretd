@@ -181,6 +181,42 @@ Examples:
 
 Successful authentication through any enabled profile shall permit recovery of the IMK and subsequent vault unlocking.
 
+### Profile Unlock Window
+
+Each profile may define an unlock window `T` in seconds. The effective window is
+the maximum `T` among enabled profiles that contain at least one functional
+factor.
+
+- When the operating system reports screen idle time less than the effective
+  window, MASTERKEY unlock shall be disabled and only enabled profiles may be
+  used.
+- When screen idle time is greater than or equal to the effective window,
+  MASTERKEY unlock shall be enabled; profiles may also remain available.
+- When no enabled profile with a functional factor exists, MASTERKEY unlock
+  shall always be enabled. MASTERKEY remains the final recovery path.
+- Disabled profiles shall never count toward the effective window and shall
+  never be usable for unlock.
+- `T = 0` disables the window and leaves MASTERKEY available.
+- If screen idle time cannot be determined, MASTERKEY unlock shall remain
+  enabled so that the vault cannot become unrecoverable.
+
+The daemon, not the client, shall enforce this policy.
+
+### Graphical Interface
+
+`secretd gui` shall provide a graphical interface that:
+
+- Shows MASTERKEY and every enabled profile as unlock options.
+- Shows disabled profiles in a faded style and prevents selecting them.
+- Shows MASTERKEY as unavailable when the unlock-window policy disables it.
+- Creates and manages factors, including password, file, Bluetooth and
+  fingerprint kinds.
+- Creates profiles from existing factors and collects the required factor
+  credentials.
+- Enables, disables, edits and deletes profiles, subject to the existing
+  recovery-path safeguards.
+- Uses the same daemon IPC protocol and validation rules as the CLI.
+
 Biometric authentication shall use an appropriate OS or hardware-backed authentication mechanism. Raw biometric data shall never be used directly as an encryption key.
 
 Bluetooth authentication shall require cryptographic device authentication and challenge-response rather than proximity detection alone.

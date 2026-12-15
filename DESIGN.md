@@ -595,7 +595,52 @@ control characters, and unique within the vault. Create shall require an
 ordered list of existing factor identifiers, at least one functional factor, and
 a credential (or cached retained factor key) for every functional factor.
 
-## 5.4 Profile Independence
+## 5.4 Profile Unlock Window
+
+A profile may carry `unlock_window_secs`, a non-negative duration `T`. The
+effective vault unlock window is the maximum `T` over enabled profiles that
+reference at least one functional factor. A value of zero disables the window.
+
+The daemon queries operating-system screen idle time before accepting a
+MASTERKEY unlock. On Linux/X11 this uses the XScreenSaver extension through
+`x11rb`; platforms or sessions where idle time is unavailable return `None`.
+The policy is:
+
+```text
+if no enabled usable profile:
+    MASTERKEY allowed
+else if idle is unknown:
+    MASTERKEY allowed
+else if idle < effective window:
+    MASTERKEY denied; enabled profiles only
+else:
+    MASTERKEY allowed
+```
+
+The policy is evaluated in the daemon. Clients only display the resulting
+`master_unlock_allowed` status and cannot override it. Profile unlock remains
+available for enabled profiles regardless of the window. Disabled profiles are
+never counted and are rejected by the existing profile-unlock path.
+
+## 5.5 Graphical Interface
+
+The graphical client is a separate `gui` module. It uses the same blocking
+IPC requests as the CLI and does not access the vault or cryptographic keys
+directly. It presents:
+
+- Vault status and lock/unlock controls.
+- An unlock view containing MASTERKEY and every profile. Disabled profiles are
+  rendered faded and cannot be selected. MASTERKEY is rendered faded when
+  `master_unlock_allowed` is false.
+- A factor management view for creating, editing metadata, changing secrets,
+  and deleting factors.
+- A profile management view for creating profiles from existing factors,
+  collecting factor credentials, editing the unlock window, enabling,
+  disabling, and deleting profiles.
+
+The GUI must never log or persist plaintext factor secrets.
+
+## 5.6 Profile Independence
 
 Every profile shall be independently recoverable and revocable.
 

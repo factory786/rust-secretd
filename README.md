@@ -32,6 +32,11 @@ The central design idea is:
   use AND logic. Profiles also carry a user-supplied unique identifier for
   exact lookup during unlock and management.
 - **Master-key recovery** — MASTERKEYS remain an independent recovery path.
+- **Profile unlock windows** — profiles can require profile-based unlock while
+  the screen has been idle for less than a configurable window, with MASTERKEY
+  always available when no usable profile remains.
+- **Graphical unlock and management** — `secretd gui` shows all unlock options,
+  fades disabled profiles, and manages factors and profiles.
 - **Session lifecycle** — explicit lock/unlock, inactivity auto-lock, session
   TTL, and authentication retry limiting.
 - **Secure IPC** — versioned, length-prefixed protocol over a
@@ -61,6 +66,7 @@ The system is split into independent subsystems:
 | `daemon` | Process lifecycle, session state, locking |
 | `ipc` | Unix socket transport and versioned protocol |
 | `cli` | User-facing command interface |
+| `gui` | Graphical unlock and factor/profile management |
 
 Cryptographic choices: Argon2id (m=19456 KiB, t=2, p=1), HKDF-SHA-256,
 XChaCha20-Poly1305, and n-of-n XOR secret sharing for multi-factor AND profiles.
@@ -124,6 +130,7 @@ In another terminal, unlock and use the vault:
 ```sh
 secretd unlock
 secretd unlock --gui                              # graphical password dialog
+secretd gui                                       # general unlock/management GUI
 secretd entry add --identifier work-mail --title mail --username alice
 secretd entry get --identifier work-mail          # prints only the secret to stdout
 secretd entry list
@@ -140,12 +147,14 @@ secretd factor add --identifier phone-finger --name "Phone fingerprint" \
 secretd factor list
 
 # Profiles reference existing factors by identifier.
-secretd profile add --identifier laptop --name laptop --factor laptop-pw
+secretd profile add --identifier laptop --name laptop --factor laptop-pw \
+  --unlock-window-secs 300
 secretd profile add --identifier phone --name phone \
   --factor laptop-pw --factor phone-finger
 secretd profile add --identifier file-profile --name file-profile \
   --factor recovery-file=~/recovery.key
 secretd profile list
+secretd profile edit --identifier laptop --unlock-window-secs 120
 secretd lock
 secretd unlock --profile-identifier laptop
 secretd unlock --profile-identifier file-profile \
@@ -161,6 +170,14 @@ edit and deletion can locate an entry either by its system id (printed by
 `entry add`/`entry list`) or by `--identifier`. Search accepts a free-text
 query plus optional `--identifier`, `--key` and `--value` filters. Profiles and
 factors can likewise be managed by `--identifier` or by their system id.
+
+A profile's `--unlock-window-secs` sets `T`. While the operating system reports
+screen idle time below the largest `T` among enabled usable profiles, MASTERKEY
+unlock is denied and only profiles may unlock. MASTERKEY becomes available once
+the screen has been idle for that window, when no enabled profile remains, or
+when idle time cannot be determined (for example on Wayland or headless
+sessions). `T = 0` disables the restriction. `secretd gui` displays the current
+policy, fades disabled profiles, and fades MASTERKEY when it is unavailable.
 
 Factors support the kinds `password`, `file`, `bluetooth` and `fingerprint`.
 Password factors have a retention mode:

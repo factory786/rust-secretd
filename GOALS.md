@@ -46,9 +46,9 @@ manually.
 | Foundation and architecture | 3 | 0 | 0 |
 | Cryptography and key hierarchy | 7 | 0 | 1 |
 | Vault and persistence | 7 | 0 | 2 |
-| Authentication and profiles | 10 | 0 | 1 |
+| Authentication and profiles | 11 | 0 | 1 |
 | Daemon and session | 5 | 0 | 1 |
-| IPC and CLI | 8 | 1 | 1 |
+| IPC and CLI | 9 | 1 | 1 |
 | Testing and security validation | 4 | 1 | 3 |
 | Future extensions | 0 | 0 | 1 |
 
@@ -538,6 +538,57 @@ that every supplied file path belongs to a file factor in the selected profile.
 `unlock_factor_files_require_file_factors_and_paths`.
 
 **Commit:** `60723cc` (feature branch `feature/G56-unified-factor-option`).
+
+---
+
+### G57 — Profile unlock window and screen-idle policy ✅
+
+Each profile can define `unlock_window_secs` (`T`). The daemon computes the
+maximum `T` over enabled profiles with at least one functional factor. While
+screen idle time is below that window, MASTERKEY unlock is denied and only
+profiles may unlock. If no usable profile remains, or idle time is unavailable,
+MASTERKEY remains available. `T = 0` disables the window. Disabled profiles are
+never counted and cannot unlock.
+
+**Implementation:** `Profile.unlock_window_secs` and the matching
+`ProfileSummary` field; vault format 6 with a read-only format-5 migration in
+`src/vault/format.rs`; `Vault::effective_unlock_window_secs` and
+`Vault::master_unlock_allowed`; X11 XScreenSaver idle query in
+`src/daemon/idle.rs`; unlock-policy fields in `StatusInfo`; daemon enforcement
+returning `ProtocolError::ProfileUnlockRequired`; `profile add
+--unlock-window-secs`, `profile edit`, and policy output from `status`.
+
+**Tests:** `unlock_window_controls_master_availability`,
+`profile_edit_updates_window_and_persists`,
+`v5_upgrade_sets_zero_unlock_window_and_current_version`, and the daemon
+profile-edit/unlock-window assertions in `tests/daemon.rs`.
+
+**Commit:** `9428af1` (feature branch `feature/G57-G58-unlock-window-gui`).
+
+---
+
+### G58 — General unlock and management GUI ✅
+
+`secretd gui` provides a graphical unlock view and management views for
+factors and profiles. The unlock view shows MASTERKEY and all profiles, fades
+disabled profiles, and fades MASTERKEY when the unlock-window policy denies it.
+Management supports factor creation, metadata/secret edits and deletion, plus
+profile creation, credential collection, unlock-window editing, enable/disable
+and deletion.
+
+**Implementation:** `src/gui.rs` and the `secretd gui` command. The GUI uses a
+blocking IPC client (`client::send_request_blocking`) and never accesses the
+vault directly. It provides an unlock view with MASTERKEY and every profile,
+fades disabled profiles and a policy-disabled MASTERKEY, and management views
+for factor creation/metadata/secret changes/deletion and profile
+creation/credential collection/unlock-window editing/enable/disable/deletion.
+
+**Tests:** `gui_starts_without_daemon_and_reports_error`,
+`request_ids_are_unique_and_hex_encoded`, the headless `secretd gui` smoke
+check, and the repository-wide `cargo fmt`, `cargo check`, `cargo clippy`, and
+`cargo test` runs. Interactive GUI rendering is not automated.
+
+**Commit:** `9428af1` (feature branch `feature/G57-G58-unlock-window-gui`).
 
 ---
 

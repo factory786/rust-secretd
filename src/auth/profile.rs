@@ -29,6 +29,9 @@ pub struct Profile {
     pub name: String,
     pub description: String,
     pub enabled: bool,
+    /// Seconds of screen idle time during which MASTERKEY unlock is disabled
+    /// while this profile is enabled. Zero disables the window.
+    pub unlock_window_secs: u64,
     /// Ordered references to vault-level factor entities.
     pub factor_ids: Vec<String>,
     /// One wrapped profile-KEK share per functional factor.
@@ -44,6 +47,7 @@ pub struct ProfileSummary {
     pub name: String,
     pub description: String,
     pub enabled: bool,
+    pub unlock_window_secs: u64,
     pub factors: Vec<FactorSummary>,
 }
 
@@ -54,6 +58,7 @@ pub struct ProfileInput {
     pub identifier: String,
     pub name: String,
     pub description: String,
+    pub unlock_window_secs: u64,
 }
 
 impl Profile {
@@ -71,6 +76,7 @@ impl Profile {
             identifier,
             name,
             description,
+            unlock_window_secs,
         } = input;
         if factors.is_empty() {
             return Err(AuthError::FactorCount);
@@ -120,6 +126,7 @@ impl Profile {
             name,
             description,
             enabled: true,
+            unlock_window_secs,
             factor_ids: factors.iter().map(|factor| factor.id.clone()).collect(),
             wrapped_shares,
             wrapped_imk,
@@ -220,6 +227,7 @@ impl Profile {
             name: self.name.clone(),
             description: self.description.clone(),
             enabled: self.enabled,
+            unlock_window_secs: self.unlock_window_secs,
             factors,
         }
     }

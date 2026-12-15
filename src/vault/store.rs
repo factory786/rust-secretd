@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use zeroize::Zeroizing;
 
@@ -16,7 +17,7 @@ use crate::crypto::{self, encryption, kdf, key_wrapping, Key};
 use crate::vault::entry::{
     new_id, now_unix, Entry, EntryFilter, EntryInput, EntrySummary, EntryView, MAX_IDENTIFIER_LEN,
 };
-use crate::vault::format::{EncryptedEntry, VaultFile, MAGIC};
+use crate::vault::format::{EncryptedEntry, VaultFile, VaultFileV5, MAGIC};
 use crate::vault::persistence;
 use crate::VAULT_FORMAT_VERSION;
 
@@ -221,6 +222,10 @@ impl Vault {
         if !supported_version(header.format_version) {
             return Err(VaultError::UnsupportedVersion);
         }
+        if header.format_version == 5 {
+            let legacy: VaultFileV5 = Self::decode(bytes)?;
+            return Ok(legacy.upgrade());
+        }
         Self::decode(bytes)
     }
 
@@ -331,6 +336,47 @@ impl Vault {
 
     pub fn profile_count(&self) -> usize {
         self.file.profiles.len()
+    }
+
+    /// Maximum unlock window over enabled profiles that contain a functional
+    /// factor. Zero means MASTERKEY is always available.
+    pub fn effective_unlock_window_secs(&self) -> u64 {
+        self.file
+            .profiles
+            .iter()
+            .filter(|profile| profile.enabled)
+            .filter(|profile| {
+                profile.factor_ids.iter().any(|factor_id| {
+                    self.file
+                        .factors
+                        .iter()
+                        .any(|factor| factor.id == *factor_id && factor.kind.is_functional())
+                })
+            })
+            .map(|profile| profile.unlock_window_secs)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// MASTERKEY is denied only while an enabled usable profile exists and the
+    /// screen idle time is below the effective unlock window.
+    pub fn master_unlock_allowed(&self, screen_idle: Option<Duration>) -> bool {
+        let has_usable_profile = self.file.profiles.iter().any(|profile| {
+            profile.enabled
+                && profile.factor_ids.iter().any(|factor_id| {
+                    self.file
+                        .factors
+                        .iter()
+                        .any(|factor| factor.id == *factor_id && factor.kind.is_functional())
+                })
+        });
+        if !has_usable_profile {
+            return true;
+        }
+        match screen_idle {
+            Some(idle) => idle.as_secs() >= self.effective_unlock_window_secs(),
+            None => true,
+        }
     }
 
     pub fn factor_count(&self) -> usize {
@@ -648,11 +694,10 @@ impl Vault {
         Ok(out)
     }
 
-    fn profile_identifier_conflict(&self, identifier: &str) -> bool {
-        self.file
-            .profiles
-            .iter()
-            .any(|profile| profile.identifier == identifier)
+    fn profile_identifier_conflict(&self, identifier: &str, except_id: Option<&str>) -> bool {
+        self.file.profiles.iter().any(|profile| {
+            profile.identifier == identifier && except_id != Some(profile.id.as_str())
+        })
     }
 
     fn profile_id_for_identifier(&self, identifier: &str) -> Result<String, VaultError> {
@@ -905,6 +950,18 @@ impl Vault {
         factor_ids: &[String],
         credentials: &[FactorCredential],
     ) -> Result<String, VaultError> {
+        self.create_profile_with_window(identifier, name, description, factor_ids, credentials, 0)
+    }
+
+    pub fn create_profile_with_window(
+        &mut self,
+        identifier: String,
+        name: String,
+        description: String,
+        factor_ids: &[String],
+        credentials: &[FactorCredential],
+        unlock_window_secs: u64,
+    ) -> Result<String, VaultError> {
         self.unlocked()?;
         if factor_ids.is_empty() {
             return Err(VaultError::FactorCount);
@@ -928,7 +985,7 @@ impl Vault {
         }
         let identifier =
             normalize_identifier(&identifier).ok_or(VaultError::InvalidProfileIdentifier)?;
-        if self.profile_identifier_conflict(&identifier) {
+        if self.profile_identifier_conflict(&identifier, None) {
             return Err(VaultError::ProfileIdentifierExists);
         }
         let factor_keys = self.resolve_factor_keys(factor_ids, credentials, true)?;
@@ -940,6 +997,7 @@ impl Vault {
                 identifier,
                 name,
                 description,
+                unlock_window_secs,
             },
             &self.file.vault_id,
             &imk,
@@ -950,6 +1008,48 @@ impl Vault {
         self.save()?;
         self.cache_retained_keys(factor_ids, &factor_keys);
         Ok(id)
+    }
+
+    pub fn update_profile(
+        &mut self,
+        id: &str,
+        identifier: Option<String>,
+        name: Option<String>,
+        description: Option<String>,
+        unlock_window_secs: Option<u64>,
+    ) -> Result<(), VaultError> {
+        self.unlocked()?;
+        let index = self
+            .file
+            .profiles
+            .iter()
+            .position(|profile| profile.id == id)
+            .ok_or(VaultError::ProfileNotFound)?;
+        let new_identifier = match identifier {
+            Some(identifier) => {
+                let identifier = normalize_identifier(&identifier)
+                    .ok_or(VaultError::InvalidProfileIdentifier)?;
+                if self.profile_identifier_conflict(&identifier, Some(id)) {
+                    return Err(VaultError::ProfileIdentifierExists);
+                }
+                Some(identifier)
+            }
+            None => None,
+        };
+        let profile = &mut self.file.profiles[index];
+        if let Some(identifier) = new_identifier {
+            profile.identifier = identifier;
+        }
+        if let Some(name) = name {
+            profile.name = name;
+        }
+        if let Some(description) = description {
+            profile.description = description;
+        }
+        if let Some(unlock_window_secs) = unlock_window_secs {
+            profile.unlock_window_secs = unlock_window_secs;
+        }
+        self.save()
     }
 
     pub fn delete_profile(&mut self, id: &str) -> Result<(), VaultError> {

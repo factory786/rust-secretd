@@ -644,6 +644,23 @@ by `--profile` or `--profile-identifier`, prefills file-factor paths supplied
 by `--factor`, and closes after the daemon reports the vault unlocked. Closing
 the window without unlocking reports cancellation to the CLI.
 
+The unlock view guides credential entry instead of waiting passively for mouse
+clicks:
+
+- On first display it selects MASTERKEY when the daemon permits it, otherwise
+  the first enabled profile with a functional factor, and focuses the first
+  credential input.
+- Selecting a profile focuses its first functional factor.
+- Enter in a filled factor field moves focus to the next functional factor.
+  On the final required factor it submits the profile unlock.
+- Enter in the MASTERKEY field submits MASTERKEY unlock.
+- File factors offer an in-process modal file selector. It lists directories
+  and files, supports navigation to the parent or home directory, and fills the
+  factor path when a file is chosen. Choosing a file then advances to the next
+  factor or submits when complete.
+- If submission is attempted with missing credentials, focus moves to the
+  first factor that still needs input.
+
 The GUI must never log or persist plaintext factor secrets.
 
 ### Unlock GUI selection

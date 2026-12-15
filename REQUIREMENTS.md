@@ -227,6 +227,21 @@ single-window client. The standalone client shall:
 - Close and report success after the daemon confirms the vault is unlocked.
 - Report cancellation or window closure as a failed unlock.
 
+The graphical unlock views shall guide credential entry proactively:
+
+- When opened while locked, select MASTERKEY when it is available, otherwise
+  the first enabled profile with a functional factor, and focus the first
+  credential input.
+- Focus the first functional factor input when a profile is selected.
+- Treat Enter in a filled factor input as submission of that factor: move focus
+  to the next functional factor, or submit the profile unlock when the final
+  required factor is filled.
+- Treat Enter in the MASTERKEY input as MASTERKEY submission.
+- Provide an in-process file selector for file factors. Selecting a file shall
+  fill the path and move to the next functional factor, or submit when complete.
+- When submission is attempted before all functional credentials are filled,
+  focus the first factor that still needs input.
+
 Biometric authentication shall use an appropriate OS or hardware-backed authentication mechanism. Raw biometric data shall never be used directly as an encryption key.
 
 Bluetooth authentication shall require cryptographic device authentication and challenge-response rather than proximity detection alone.

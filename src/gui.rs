@@ -31,6 +31,100 @@ enum UnlockChoice {
     Profile(String),
 }
 
+#[derive(Clone, PartialEq, Eq)]
+enum FocusTarget {
+    Master,
+    Factor(String),
+}
+
+struct FileEntry {
+    path: PathBuf,
+    name: String,
+    is_dir: bool,
+}
+
+struct FilePicker {
+    profile_id: String,
+    factor_id: String,
+    factor_identifier: String,
+    directory: PathBuf,
+    entries: Vec<FileEntry>,
+    selected: Option<PathBuf>,
+    error: Option<String>,
+    focus_cleared: bool,
+}
+
+enum FilePickerAction {
+    None,
+    Navigate(PathBuf),
+    Select(PathBuf),
+    Use(PathBuf),
+    Cancel,
+}
+
+impl FilePicker {
+    fn new(profile_id: &str, factor: &FactorSummary, current: Option<&str>) -> Self {
+        let directory = current
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .and_then(|path| {
+                if path.is_dir() {
+                    Some(path)
+                } else {
+                    path.parent()
+                        .filter(|parent| !parent.as_os_str().is_empty())
+                        .map(PathBuf::from)
+                }
+            })
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")));
+        let mut picker = Self {
+            profile_id: profile_id.to_string(),
+            factor_id: factor.id.clone(),
+            factor_identifier: factor.identifier.clone(),
+            directory,
+            entries: Vec::new(),
+            selected: None,
+            error: None,
+            focus_cleared: false,
+        };
+        picker.refresh();
+        picker
+    }
+
+    fn refresh(&mut self) {
+        self.entries.clear();
+        self.error = None;
+        let read_dir = match fs::read_dir(&self.directory) {
+            Ok(read_dir) => read_dir,
+            Err(error) => {
+                self.error = Some(format!("cannot read {}: {error}", self.directory.display()));
+                return;
+            }
+        };
+        for entry in read_dir.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            let is_dir = fs::metadata(&path)
+                .map(|metadata| metadata.is_dir())
+                .unwrap_or(false);
+            self.entries.push(FileEntry { path, name, is_dir });
+        }
+        self.entries.sort_by(|left, right| {
+            right
+                .is_dir
+                .cmp(&left.is_dir)
+                .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+        });
+    }
+
+    fn navigate(&mut self, directory: PathBuf) {
+        self.directory = directory;
+        self.selected = None;
+        self.refresh();
+    }
+}
+
 #[derive(Clone)]
 enum DeleteTarget {
     Factor(String),
@@ -172,9 +266,11 @@ struct GuiApp {
     factor_form: FactorForm,
     profile_form: ProfileForm,
     unlock_choice: Option<UnlockChoice>,
+    focus_target: Option<FocusTarget>,
     master_password: String,
     unlock_credentials: BTreeMap<String, String>,
     factor_paths: BTreeMap<String, PathBuf>,
+    file_picker: Option<FilePicker>,
     result_sender: Option<std::sync::mpsc::Sender<Result<(), String>>>,
     pending_delete: Option<DeleteTarget>,
 }
@@ -204,9 +300,11 @@ impl GuiApp {
             factor_form: FactorForm::default(),
             profile_form: ProfileForm::default(),
             unlock_choice: None,
+            focus_target: None,
             master_password: String::new(),
             unlock_credentials: BTreeMap::new(),
             factor_paths: BTreeMap::new(),
+            file_picker: None,
             result_sender: None,
             pending_delete: None,
         };
@@ -231,9 +329,11 @@ impl GuiApp {
             factor_form: FactorForm::default(),
             profile_form: ProfileForm::default(),
             unlock_choice: None,
+            focus_target: None,
             master_password: String::new(),
             unlock_credentials: BTreeMap::new(),
             factor_paths,
+            file_picker: None,
             result_sender: Some(result_sender),
             pending_delete: None,
         };
@@ -651,20 +751,81 @@ impl GuiApp {
         }
         self.unlock_credentials.clear();
         let Some(profile) = self.profile_by_id(id).cloned() else {
+            self.focus_target = None;
             return;
         };
-        for factor in profile.factors {
+        self.focus_target = profile
+            .factors
+            .iter()
+            .find(|factor| factor.functional)
+            .map(|factor| FocusTarget::Factor(factor.id.clone()));
+        for factor in &profile.factors {
             if factor.kind == FactorKind::File {
                 if let Some(path) = self.factor_paths.get(&factor.identifier) {
                     self.unlock_credentials
-                        .insert(factor.id, path.display().to_string());
+                        .insert(factor.id.clone(), path.display().to_string());
                 }
             }
         }
     }
 
+    fn ensure_unlock_choice(&mut self, master_allowed: bool) {
+        if self.unlock_choice.is_some() {
+            return;
+        }
+        if master_allowed {
+            self.unlock_choice = Some(UnlockChoice::Master);
+            self.focus_target = Some(FocusTarget::Master);
+            return;
+        }
+        if let Some(profile) = self
+            .profiles
+            .iter()
+            .find(|profile| {
+                profile.enabled && profile.factors.iter().any(|factor| factor.functional)
+            })
+            .cloned()
+        {
+            self.select_profile(&profile.id);
+        }
+    }
+
+    fn factor_filled(&self, factor: &FactorSummary) -> bool {
+        self.unlock_credentials
+            .get(&factor.id)
+            .is_some_and(|value| !value.is_empty())
+    }
+
+    fn advance_after_factor(&mut self, profile_id: &str, factor_id: &str) {
+        let Some(profile) = self.profile_by_id(profile_id).cloned() else {
+            return;
+        };
+        let functional = profile
+            .factors
+            .iter()
+            .filter(|factor| factor.functional)
+            .collect::<Vec<_>>();
+        if let Some(index) = functional.iter().position(|factor| factor.id == factor_id) {
+            if let Some(next) = functional.get(index + 1) {
+                self.focus_target = Some(FocusTarget::Factor(next.id.clone()));
+                return;
+            }
+        }
+        if let Some(missing) = functional.iter().find(|factor| !self.factor_filled(factor)) {
+            self.focus_target = Some(FocusTarget::Factor(missing.id.clone()));
+            return;
+        }
+        self.unlock_profile(profile_id);
+    }
+
+    fn open_file_picker(&mut self, profile_id: &str, factor: &FactorSummary) {
+        let current = self.unlock_credentials.get(&factor.id).cloned();
+        self.file_picker = Some(FilePicker::new(profile_id, factor, current.as_deref()));
+    }
+
     fn unlock_master(&mut self) {
         if self.master_password.is_empty() {
+            self.focus_target = Some(FocusTarget::Master);
             self.set_error("MASTERKEY password is required");
             return;
         }
@@ -677,8 +838,14 @@ impl GuiApp {
                 self.set_ok("vault unlocked");
                 self.refresh();
             }
-            Ok(_) => self.set_error("unexpected unlock response"),
-            Err(error) => self.set_error(error),
+            Ok(_) => {
+                self.focus_target = Some(FocusTarget::Master);
+                self.set_error("unexpected unlock response");
+            }
+            Err(error) => {
+                self.focus_target = Some(FocusTarget::Master);
+                self.set_error(error);
+            }
         }
     }
 
@@ -714,6 +881,7 @@ impl GuiApp {
                 FactorKind::Password => match self.unlock_credentials.get(&factor.id) {
                     Some(secret) if !secret.is_empty() => secret.as_bytes().to_vec(),
                     _ => {
+                        self.focus_target = Some(FocusTarget::Factor(factor.id.clone()));
                         self.set_error(format!(
                             "password required for factor '{}'",
                             factor.identifier
@@ -725,6 +893,7 @@ impl GuiApp {
                     Some(path) if !path.is_empty() => match fs::read(path) {
                         Ok(bytes) => bytes,
                         Err(error) => {
+                            self.focus_target = Some(FocusTarget::Factor(factor.id.clone()));
                             self.set_error(format!(
                                 "failed to read file for factor '{}': {error}",
                                 factor.identifier
@@ -733,6 +902,7 @@ impl GuiApp {
                         }
                     },
                     _ => {
+                        self.focus_target = Some(FocusTarget::Factor(factor.id.clone()));
                         self.set_error(format!(
                             "file path required for factor '{}'",
                             factor.identifier
@@ -747,6 +917,11 @@ impl GuiApp {
                 secret,
             });
         }
+        let first_factor = profile
+            .factors
+            .iter()
+            .find(|factor| factor.functional)
+            .map(|factor| factor.id.clone());
         match self.send(Command::Unlock(UnlockMethod::Profile {
             id: id.into(),
             credentials,
@@ -756,11 +931,18 @@ impl GuiApp {
                     secret.zeroize();
                 }
                 self.unlock_credentials.clear();
+                self.focus_target = None;
                 self.set_ok("vault unlocked");
                 self.refresh();
             }
-            Ok(_) => self.set_error("unexpected unlock response"),
-            Err(error) => self.set_error(error),
+            Ok(_) => {
+                self.focus_target = first_factor.map(FocusTarget::Factor);
+                self.set_error("unexpected unlock response");
+            }
+            Err(error) => {
+                self.focus_target = first_factor.map(FocusTarget::Factor);
+                self.set_error(error);
+            }
         }
     }
 
@@ -768,6 +950,7 @@ impl GuiApp {
         match self.send(Command::Lock) {
             Ok(ResponseData::Ok) => {
                 self.unlock_choice = None;
+                self.focus_target = None;
                 self.master_password.zeroize();
                 self.unlock_credentials.clear();
                 self.set_ok("vault locked");
@@ -775,6 +958,114 @@ impl GuiApp {
             }
             Ok(_) => self.set_error("unexpected lock response"),
             Err(error) => self.set_error(error),
+        }
+    }
+
+    fn render_file_picker(&mut self, ctx: &egui::Context) {
+        let Some(mut picker) = self.file_picker.take() else {
+            return;
+        };
+        if !picker.focus_cleared {
+            if let Some(focused) = ctx.memory(|memory| memory.focused()) {
+                ctx.memory_mut(|memory| memory.surrender_focus(focused));
+            }
+            picker.focus_cleared = true;
+        }
+        let mut action = FilePickerAction::None;
+        let modal = egui::Modal::new(egui::Id::unique("unlock-file-picker")).show(ctx, |ui| {
+            ui.set_min_width(560.0);
+            ui.heading(format!("Select file for '{}'", picker.factor_identifier));
+            ui.horizontal(|ui| {
+                if ui.button("Up").clicked() {
+                    if let Some(parent) = picker.directory.parent() {
+                        action = FilePickerAction::Navigate(parent.to_path_buf());
+                    }
+                }
+                if ui.button("Home").clicked() {
+                    if let Some(home) = std::env::var_os("HOME") {
+                        action = FilePickerAction::Navigate(PathBuf::from(home));
+                    }
+                }
+                ui.monospace(picker.directory.display().to_string());
+            });
+            if let Some(error) = &picker.error {
+                ui.colored_label(egui::Color32::LIGHT_RED, error);
+            }
+            ui.separator();
+            egui::ScrollArea::vertical()
+                .id_salt("unlock-file-picker-list")
+                .max_height(300.0)
+                .show(ui, |ui| {
+                    if picker.entries.is_empty() {
+                        ui.label("(empty directory)");
+                    }
+                    for entry in &picker.entries {
+                        let selected = picker.selected.as_ref() == Some(&entry.path);
+                        let label = if entry.is_dir {
+                            format!("[dir]  {}", entry.name)
+                        } else {
+                            format!("       {}", entry.name)
+                        };
+                        let response = ui.selectable_label(selected, label);
+                        if response.clicked() {
+                            action = if entry.is_dir {
+                                FilePickerAction::Navigate(entry.path.clone())
+                            } else {
+                                FilePickerAction::Select(entry.path.clone())
+                            };
+                        }
+                        if response.double_clicked() && !entry.is_dir {
+                            action = FilePickerAction::Use(entry.path.clone());
+                        }
+                    }
+                });
+            ui.separator();
+            if let Some(selected) = &picker.selected {
+                ui.label(format!("Selected: {}", selected.display()));
+            }
+            let mut use_file = false;
+            ui.horizontal(|ui| {
+                use_file = ui
+                    .add_enabled(picker.selected.is_some(), egui::Button::new("Use file"))
+                    .clicked();
+                if ui.button("Cancel").clicked() {
+                    action = FilePickerAction::Cancel;
+                }
+            });
+            if use_file {
+                if let Some(path) = picker.selected.clone() {
+                    action = FilePickerAction::Use(path);
+                }
+            }
+            if matches!(action, FilePickerAction::None)
+                && ui.input(|input| input.key_pressed(egui::Key::Enter))
+            {
+                if let Some(path) = picker.selected.clone() {
+                    action = FilePickerAction::Use(path);
+                }
+            }
+        });
+        if modal.should_close() && matches!(action, FilePickerAction::None) {
+            action = FilePickerAction::Cancel;
+        }
+        match action {
+            FilePickerAction::None => self.file_picker = Some(picker),
+            FilePickerAction::Navigate(path) => {
+                picker.navigate(path);
+                self.file_picker = Some(picker);
+            }
+            FilePickerAction::Select(path) => {
+                picker.selected = Some(path);
+                self.file_picker = Some(picker);
+            }
+            FilePickerAction::Use(path) => {
+                self.unlock_credentials
+                    .insert(picker.factor_id.clone(), path.display().to_string());
+                self.advance_after_factor(&picker.profile_id, &picker.factor_id);
+            }
+            FilePickerAction::Cancel => {
+                self.focus_target = Some(FocusTarget::Factor(picker.factor_id));
+            }
         }
     }
 
@@ -804,19 +1095,30 @@ impl GuiApp {
             return;
         }
 
-        let mut unlock_master = false;
-        let mut unlock_profile = None;
         let master_allowed = status.master_unlock_allowed;
         if !master_allowed && matches!(self.unlock_choice, Some(UnlockChoice::Master)) {
             self.unlock_choice = None;
             self.master_password.zeroize();
         }
+        if let Some(UnlockChoice::Profile(id)) = &self.unlock_choice {
+            if !self
+                .profile_by_id(id)
+                .is_some_and(|profile| profile.enabled)
+            {
+                self.unlock_choice = None;
+            }
+        }
+        self.ensure_unlock_choice(master_allowed);
+        let picker_open = self.file_picker.is_some();
+
+        let mut unlock_master = false;
         ui.separator();
         ui.horizontal(|ui| {
             let selected = matches!(self.unlock_choice, Some(UnlockChoice::Master));
             if master_allowed {
                 if ui.selectable_label(selected, "MASTERKEY").clicked() {
                     self.unlock_choice = Some(UnlockChoice::Master);
+                    self.focus_target = Some(FocusTarget::Master);
                 }
             } else {
                 ui.add_enabled(
@@ -833,12 +1135,19 @@ impl GuiApp {
         if matches!(self.unlock_choice, Some(UnlockChoice::Master)) {
             ui.horizontal(|ui| {
                 ui.label("MASTERKEY:");
-                ui.add(
+                let response = ui.add(
                     egui::TextEdit::singleline(&mut self.master_password)
                         .password(true)
                         .hint_text("master password"),
                 );
-                unlock_master = ui.button("Unlock with MASTERKEY").clicked();
+                if !picker_open && matches!(self.focus_target, Some(FocusTarget::Master)) {
+                    response.request_focus();
+                    self.focus_target = None;
+                }
+                let enter = !picker_open
+                    && (response.has_focus() || response.lost_focus())
+                    && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                unlock_master = ui.button("Unlock with MASTERKEY").clicked() || enter;
             });
         }
 
@@ -879,10 +1188,21 @@ impl GuiApp {
                 }
             });
             if selected {
+                let functional_count = profile
+                    .factors
+                    .iter()
+                    .filter(|factor| factor.functional)
+                    .count();
+                let mut functional_index = 0;
+                let mut enter_handled = false;
                 for factor in &profile.factors {
                     if !factor.functional {
                         continue;
                     }
+                    functional_index += 1;
+                    let is_last = functional_index == functional_count;
+                    let mut browse = false;
+                    let mut advance = false;
                     ui.horizontal(|ui| {
                         ui.label(format!("{} ({}):", factor.identifier, factor.kind));
                         let value = self
@@ -893,19 +1213,45 @@ impl GuiApp {
                             FactorKind::File => "file path",
                             _ => "password",
                         };
-                        ui.add(
+                        let response = ui.add(
                             egui::TextEdit::singleline(value)
                                 .password(factor.kind == FactorKind::Password)
                                 .hint_text(hint),
                         );
+                        if !picker_open
+                            && matches!(&self.focus_target, Some(FocusTarget::Factor(id)) if id == &factor.id)
+                        {
+                            response.request_focus();
+                            self.focus_target = None;
+                        }
+                        let enter = !picker_open
+                            && !enter_handled
+                            && (response.has_focus() || response.lost_focus())
+                            && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                        enter_handled = enter_handled || enter;
+                        if factor.kind == FactorKind::File {
+                            browse = ui.button("Browse...").clicked();
+                        }
+                        let clicked = ui
+                            .button(if is_last { "Unlock" } else { "Next" })
+                            .clicked();
+                        advance = enter || clicked;
                     });
+                    if browse {
+                        self.open_file_picker(&profile.id, factor);
+                    } else if advance {
+                        if self.factor_filled(factor) {
+                            self.advance_after_factor(&profile.id, &factor.id);
+                        } else if factor.kind == FactorKind::File {
+                            self.open_file_picker(&profile.id, factor);
+                        } else {
+                            self.focus_target = Some(FocusTarget::Factor(factor.id.clone()));
+                        }
+                    }
                 }
-                unlock_profile = Some(profile.id);
-            }
-        }
-        if let Some(id) = unlock_profile {
-            if ui.button("Unlock with profile").clicked() {
-                self.unlock_profile(&id);
+                if functional_count == 0 {
+                    ui.label("This profile has no functional factors.");
+                }
             }
         }
         if unlock_master {
@@ -1371,6 +1717,13 @@ impl GuiApp {
             };
             ui.colored_label(color, &notice.text);
         }
+        let ctx = ui.ctx().clone();
+        self.render_file_picker(&ctx);
+        if unlock_only && self.status.as_ref().is_some_and(|status| status.unlocked) {
+            self.finish(Ok(()));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
         if refresh {
             self.refresh();
             if unlock_only && self.status.as_ref().is_some_and(|status| status.unlocked) {
@@ -1564,6 +1917,50 @@ mod tests {
             sender,
         );
         assert!(result.is_err());
+    }
+
+    fn file_factor() -> FactorSummary {
+        FactorSummary {
+            id: "factor-id".into(),
+            identifier: "recovery-file".into(),
+            name: "Recovery file".into(),
+            description: String::new(),
+            kind: FactorKind::File,
+            password_mode: None,
+            functional: true,
+            cached: false,
+            profile_count: 1,
+        }
+    }
+
+    #[test]
+    fn file_picker_lists_directories_before_files() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::create_dir(directory.path().join("nested")).unwrap();
+        fs::write(directory.path().join("recovery.key"), b"secret").unwrap();
+        let picker = FilePicker::new(
+            "profile-id",
+            &file_factor(),
+            Some(directory.path().to_str().unwrap()),
+        );
+        assert_eq!(picker.directory, directory.path());
+        assert_eq!(
+            picker.entries.first().map(|entry| entry.name.as_str()),
+            Some("nested")
+        );
+        assert!(picker
+            .entries
+            .iter()
+            .any(|entry| entry.name == "recovery.key" && !entry.is_dir));
+    }
+
+    #[test]
+    fn file_picker_starts_in_parent_of_current_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("recovery.key");
+        fs::write(&file, b"secret").unwrap();
+        let picker = FilePicker::new("profile-id", &file_factor(), Some(file.to_str().unwrap()));
+        assert_eq!(picker.directory, directory.path());
     }
 
     #[test]

@@ -582,11 +582,19 @@ vault directly. It provides an unlock view with MASTERKEY and every profile,
 fades disabled profiles and a policy-disabled MASTERKEY, and management views
 for factor creation/metadata/secret changes/deletion and profile
 creation/credential collection/unlock-window editing/enable/disable/deletion.
+The profile form uses distinct scroll-area IDs so the profile list and factor
+picker render independently. Both the general GUI and the password prompt use
+a shared borderless, translucent, centered overlay viewport. On X11 the window
+is override-redirect with dialog type so tiling WMs such as StumpWM cannot
+re-tile or move it; a best-effort helper assigns keyboard focus.
 
 **Tests:** `gui_starts_without_daemon_and_reports_error`,
+`overlay_viewport_is_borderless_and_transparent`,
 `request_ids_are_unique_and_hex_encoded`, the headless `secretd gui` smoke
 check, and the repository-wide `cargo fmt`, `cargo check`, `cargo clippy`, and
-`cargo test` runs. Interactive GUI rendering is not automated.
+`cargo test` runs. Manual Xvfb validation covered centered 1100x800 and 380x170
+windows, profile creation/editing, and MASTERKEY entry through the password
+prompt. Compositor transparency is not automated.
 
 **Commit:** `9428af1` (feature branch `feature/G57-G58-unlock-window-gui`).
 

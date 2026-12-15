@@ -583,36 +583,42 @@ impl eframe::App for PasswordPromptApp {
         }
         let mut submit_clicked = false;
         let mut cancel_clicked = false;
-        eframe::egui::CentralPanel::default().show(ui, |ui| {
-            ui.heading("secretd");
-            if self.prompts.len() > 1 {
-                ui.label(format!(
-                    "Factor {} of {}",
-                    self.active + 1,
-                    self.prompts.len()
-                ));
-            }
-            ui.label(&self.prompts[self.active]);
-            let response = ui.add(
-                eframe::egui::TextEdit::singleline(&mut self.passwords[self.active])
-                    .password(true)
-                    .hint_text("Password"),
-            );
-            if !self.focus_requested {
-                response.request_focus();
-                self.focus_requested = true;
-            }
-            let button = if self.is_last() { "Unlock" } else { "Next" };
-            ui.horizontal(|ui| {
-                submit_clicked = ui
-                    .add_enabled(
-                        !self.passwords[self.active].is_empty(),
-                        eframe::egui::Button::new(button),
-                    )
-                    .clicked();
-                cancel_clicked = ui.button("Cancel").clicked();
+        let frame = eframe::egui::Frame::new()
+            .fill(eframe::egui::Color32::from_black_alpha(180))
+            .inner_margin(eframe::egui::Margin::same(16))
+            .corner_radius(10.0);
+        eframe::egui::CentralPanel::default()
+            .frame(frame)
+            .show(ui, |ui| {
+                ui.heading("secretd");
+                if self.prompts.len() > 1 {
+                    ui.label(format!(
+                        "Factor {} of {}",
+                        self.active + 1,
+                        self.prompts.len()
+                    ));
+                }
+                ui.label(&self.prompts[self.active]);
+                let response = ui.add(
+                    eframe::egui::TextEdit::singleline(&mut self.passwords[self.active])
+                        .password(true)
+                        .hint_text("Password"),
+                );
+                if !self.focus_requested {
+                    response.request_focus();
+                    self.focus_requested = true;
+                }
+                let button = if self.is_last() { "Unlock" } else { "Next" };
+                ui.horizontal(|ui| {
+                    submit_clicked = ui
+                        .add_enabled(
+                            !self.passwords[self.active].is_empty(),
+                            eframe::egui::Button::new(button),
+                        )
+                        .clicked();
+                    cancel_clicked = ui.button("Cancel").clicked();
+                });
             });
-        });
         let enter = ui.input(|input| input.key_pressed(eframe::egui::Key::Enter));
         let escape = ui.input(|input| input.key_pressed(eframe::egui::Key::Escape));
         if submit_clicked || enter {
@@ -638,13 +644,12 @@ fn prompt_secrets_gui(prompts: &[String]) -> Result<Vec<Zeroizing<String>>, Stri
     let (sender, receiver) = std::sync::mpsc::channel();
     let app = PasswordPromptApp::new(prompts.to_vec(), sender);
     let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("secretd")
-            .with_inner_size([380.0, 170.0])
-            .with_resizable(false)
+        viewport: crate::gui::overlay_viewport("secretd", [380.0, 170.0], false)
             .with_always_on_top(),
+        centered: true,
         ..Default::default()
     };
+    crate::gui::focus_overlay_window("secretd");
     eframe::run_native(
         "secretd",
         options,
